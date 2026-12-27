@@ -1,0 +1,27 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Virtual environments & third-party weights
+.venv/
+venv/
+env/
+third_party/
+checkpoints/
+weights/
+_DATA/
+
+# Pipeline data & outputs
+data/
+outputs/
+*.npz
+*.mp4
+*.pkl
+*.pth
+*.ckpt
+*.pt

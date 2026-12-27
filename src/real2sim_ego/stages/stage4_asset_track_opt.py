@@ -1,0 +1,584 @@
+"""Stage 4 (Notebook 4a): Tabletop Object Asset Construction + 6DoF Tracking + PyTorch Anti-Penetration.
+
+Combines:
+1. Clean Frame-0 3D asset creation (`box`, `cylinder`, or `2.5D extruded mesh` + `CoACD`) with
+   `min_collision_thickness_m >= 8mm` so thin/flat parts (lids, keyboards, brackets) never tunnel.
+2. 6DoF rigid object trajectory estimation across video via `SpaTrackerV2` (primary) or
+   pyramidal Lucas-Kanade optical flow lifted through stabilized `MoGe-2` depth (`flow_moge` fallback),
+   solved per-frame with outlier-robust `kabsch_ransac_se3` + quaternion SLERP gap filling.
+3. Fast PyTorch (~150 Adam steps, ~1-2s/clip) joint Hand-Object-Table refinement enforcing:
+   - Zero table penetration (`z >= 0` for all hand joints/vertices and object bottom corners).
+   - Zero hand-inside-object penetration (analytic local-frame box SDF).
+   - Fingertip-to-surface contact attraction during active contact / object lift frames.
+   - Second-order acceleration smoothness.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+from pathlib import Path
+from typing import Dict, Tuple
+import cv2
+import numpy as np
+from scipy.spatial.transform import Rotation, Slerp
+from tqdm import tqdm
+
+from real2sim_ego.config import PipelineConfig, load_config
+from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
+from real2sim_ego.stages.stage2_sam2_moge import unpack_bool_masks
+from real2sim_ego.utils.geometry3d import (
+    kabsch_ransac_se3,
+    rotmat_to_quat_wxyz,
+    transform_points,
+)
+from real2sim_ego.utils.mesh_ops import ObjectAssetSpec, build_tabletop_object_asset
+from real2sim_ego.utils.video import list_videos, read_video_frames
+
+
+FINGERTIP_INDICES = [4, 8, 12, 16, 20]  # MANO thumb, index, middle, ring, pinky tips
+
+
+def backproject_pixels_to_world(
+    uv_px: np.ndarray,
+    depth_map: np.ndarray,
+    valid_depth_mask: np.ndarray,
+    K_px: np.ndarray,
+    T_world_from_cam: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Lift `(N, 2)` pixel coordinates `(u, v)` to `z = 0` table world coordinates."""
+    H, W = depth_map.shape
+    u = np.rint(uv_px[:, 0]).astype(np.int32)
+    v = np.rint(uv_px[:, 1]).astype(np.int32)
+    in_bounds = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+
+    u_safe = np.clip(u, 0, W - 1)
+    v_safe = np.clip(v, 0, H - 1)
+    z = depth_map[v_safe, u_safe].astype(np.float64)
+    ok = in_bounds & valid_depth_mask[v_safe, u_safe] & (z > 0.05) & np.isfinite(z)
+
+    fx, fy = float(K_px[0, 0]), float(K_px[1, 1])
+    cx, cy = float(K_px[0, 2]), float(K_px[1, 2])
+    x_cam = (uv_px[:, 0] - cx) * z / max(fx, 1e-6)
+    y_cam = (uv_px[:, 1] - cy) * z / max(fy, 1e-6)
+    pts_cam = np.stack([x_cam, y_cam, z], axis=-1)
+    pts_world = transform_points(T_world_from_cam, pts_cam)
+    return pts_world, ok
+
+
+def sample_seed_pixels_in_mask(
+    obj_mask_0: np.ndarray,
+    valid_depth_0: np.ndarray,
+    max_points: int = 256,
+) -> np.ndarray:
+    """Uniformly sample up to `max_points` interior `(u, v)` pixels inside the clean Frame-0 object mask."""
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    inner = (cv2.erode(obj_mask_0.astype(np.uint8), erode_k, iterations=1) > 0) & valid_depth_0
+    if np.count_nonzero(inner) < 16:
+        inner = obj_mask_0 & valid_depth_0
+    ys, xs = np.where(inner)
+    if xs.size == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    pts_uv = np.stack([xs, ys], axis=-1).astype(np.float32)
+    if pts_uv.shape[0] > max_points:
+        step = np.linspace(0, pts_uv.shape[0] - 1, max_points, dtype=int)
+        pts_uv = pts_uv[step]
+    return pts_uv
+
+
+def track_points_2d_spatracker_or_flow(
+    frames_rgb: np.ndarray,
+    seed_uv_0: np.ndarray,
+    obj_masks: np.ndarray,
+    hand_union_masks: np.ndarray,
+    backend: str,
+    model_id: str,
+    device: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Track `N` seed pixels across `T` frames, returning `(tracks_uv [T, N, 2], vis_mask [T, N])`."""
+    T = frames_rgb.shape[0]
+    N = seed_uv_0.shape[0]
+    if N == 0:
+        return np.zeros((T, 0, 2), dtype=np.float32), np.zeros((T, 0), dtype=bool)
+
+    if backend == "spatracker_v2":
+        try:
+            return _run_spatracker_v2_2d(frames_rgb, seed_uv_0, obj_masks, hand_union_masks, model_id, device)
+        except ImportError:
+            print("[Stage 4] SpaTrackerV2 package not found; falling back to `flow_moge` 3D point tracker.")
+
+    return _run_lk_flow_tracker(frames_rgb, seed_uv_0, obj_masks, hand_union_masks)
+
+
+def _run_spatracker_v2_2d(
+    frames_rgb: np.ndarray,
+    seed_uv_0: np.ndarray,
+    obj_masks: np.ndarray,
+    hand_union_masks: np.ndarray,
+    model_id: str,
+    device: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Run `Yuxihenry/SpatialTrackerV2-Offline` on `(T, H, W, 3)` video with Frame-0 seed queries."""
+    import torch
+    from predictor import Predictor  # type: ignore
+
+    model = Predictor.from_pretrained(model_id).to(device).eval()
+    video_t = (
+        torch.from_numpy(frames_rgb.astype(np.float32))
+        .permute(0, 3, 1, 2)[None]
+        .to(device)
+    )  # (1, T, 3, H, W)
+    queries = np.concatenate([np.zeros((seed_uv_0.shape[0], 1), dtype=np.float32), seed_uv_0], axis=-1)
+    queries_t = torch.from_numpy(queries)[None].to(device)  # (1, N, 3) -> (t=0, u, v)
+
+    with torch.no_grad():
+        pred = model(video_t, queries=queries_t)
+
+    if isinstance(pred, dict):
+        tracks = pred.get("tracks", pred.get("pred_tracks"))[0, ..., :2].float().cpu().numpy()
+        vis = pred.get("visibility", pred.get("pred_visibility"))[0].bool().cpu().numpy()
+    else:
+        tracks = pred[0][0, ..., :2].float().cpu().numpy()
+        vis = pred[1][0].bool().cpu().numpy()
+
+    # Reject points currently occluded by hand mask or outside dilated SAM 2 object mask
+    H, W = obj_masks.shape[1:]
+    for t in range(frames_rgb.shape[0]):
+        u = np.clip(np.rint(tracks[t, :, 0]).astype(int), 0, W - 1)
+        v = np.clip(np.rint(tracks[t, :, 1]).astype(int), 0, H - 1)
+        vis[t] = vis[t] & obj_masks[t, v, u] & (~hand_union_masks[t, v, u])
+    return tracks, vis
+
+
+def _run_lk_flow_tracker(
+    frames_rgb: np.ndarray,
+    seed_uv_0: np.ndarray,
+    obj_masks: np.ndarray,
+    hand_union_masks: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Forward-backward pyramidal Lucas-Kanade tracker masked by SAM 2 object & hand masks."""
+    T, H, W, _ = frames_rgb.shape
+    N = seed_uv_0.shape[0]
+    tracks = np.zeros((T, N, 2), dtype=np.float32)
+    vis = np.zeros((T, N), dtype=bool)
+
+    tracks[0] = seed_uv_0
+    vis[0] = True
+    grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in frames_rgb]
+    lk_params = dict(winSize=(21, 21), maxLevel=3, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+
+    alive = np.ones(N, dtype=bool)
+    for t in range(1, T):
+        prev_pts = tracks[t - 1].reshape(-1, 1, 2)
+        nxt_pts, st_fwd, _ = cv2.calcOpticalFlowPyrLK(grays[t - 1], grays[t], prev_pts, None, **lk_params)
+        bwd_pts, st_bwd, _ = cv2.calcOpticalFlowPyrLK(grays[t], grays[t - 1], nxt_pts, None, **lk_params)
+
+        fb_err = np.linalg.norm((bwd_pts - prev_pts).reshape(-1, 2), axis=-1)
+        nxt_uv = nxt_pts.reshape(-1, 2)
+        u = np.clip(np.rint(nxt_uv[:, 0]).astype(int), 0, W - 1)
+        v = np.clip(np.rint(nxt_uv[:, 1]).astype(int), 0, H - 1)
+
+        good = (
+            alive
+            & (st_fwd.reshape(-1) == 1)
+            & (st_bwd.reshape(-1) == 1)
+            & (fb_err < 2.5)
+            & (nxt_uv[:, 0] >= 0)
+            & (nxt_uv[:, 0] < W)
+            & (nxt_uv[:, 1] >= 0)
+            & (nxt_uv[:, 1] < H)
+        )
+        tracks[t] = np.where(good[:, None], nxt_uv, tracks[t - 1])
+        # A point can remain alive briefly under partial occlusion, but only counts as visible for 3D depth
+        # lifting when inside SAM 2's object mask and NOT covered by a hand pixel!
+        alive = good
+        vis[t] = good & obj_masks[t, v, u] & (~hand_union_masks[t, v, u])
+
+    return tracks, vis
+
+
+def estimate_object_6dof_trajectory(
+    asset: ObjectAssetSpec,
+    tracks_uv: np.ndarray,
+    vis_2d: np.ndarray,
+    obj_masks: np.ndarray,
+    hand_union_masks: np.ndarray,
+    depth_maps: np.ndarray,
+    valid_depth_masks: np.ndarray,
+    intrinsics_px: np.ndarray,
+    T_world_from_cam: np.ndarray,
+    ransac_thresh_m: float = 0.020,
+    ransac_iters: int = 250,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Solve `(T, 3)` object positions and `(T, 3, 3)` rotations in table world coordinates."""
+    T = depth_maps.shape[0]
+    pos_traj = np.repeat(asset.center_world_0[None, :], T, axis=0).astype(np.float64)
+    rot_traj = np.repeat(asset.rot_world_0[None, :, :], T, axis=0).astype(np.float64)
+    pose_valid = np.zeros(T, dtype=bool)
+    pose_valid[0] = True
+
+    if tracks_uv.shape[1] >= 3:
+        pts_w_0, ok_0 = backproject_pixels_to_world(
+            tracks_uv[0], depth_maps[0], valid_depth_masks[0], intrinsics_px[0], T_world_from_cam[0]
+        )
+        # Express seed points in the object's canonical local frame at t=0
+        pts_local_0 = (pts_w_0 - asset.center_world_0[None, :]) @ asset.rot_world_0
+    else:
+        ok_0 = np.zeros(0, dtype=bool)
+        pts_local_0 = np.zeros((0, 3), dtype=np.float64)
+
+    for t in range(1, T):
+        if tracks_uv.shape[1] >= 3:
+            pts_w_t, ok_t = backproject_pixels_to_world(
+                tracks_uv[t], depth_maps[t], valid_depth_masks[t], intrinsics_px[t], T_world_from_cam[t]
+            )
+            usable = ok_0 & vis_2d[t] & ok_t
+            if np.count_nonzero(usable) >= 4:
+                R_t, p_t, inliers = kabsch_ransac_se3(
+                    pts_local_0[usable],
+                    pts_w_t[usable],
+                    inlier_thresh=ransac_thresh_m,
+                    num_iters=ransac_iters,
+                    rng_seed=t,
+                )
+                if np.count_nonzero(inliers) >= 3:
+                    rot_traj[t] = R_t
+                    pos_traj[t] = p_t
+                    pose_valid[t] = True
+                    continue
+
+        # Fallback when dense point tracks drop out: track 3D centroid shift of unoccluded object mask
+        visible_obj = obj_masks[t] & (~hand_union_masks[t]) & valid_depth_masks[t]
+        if np.count_nonzero(visible_obj) >= 30:
+            ys, xs = np.where(visible_obj)
+            if xs.size > 400:
+                sub = np.linspace(0, xs.size - 1, 400, dtype=int)
+                xs, ys = xs[sub], ys[sub]
+            pts_w, ok_c = backproject_pixels_to_world(
+                np.stack([xs, ys], axis=-1).astype(np.float32),
+                depth_maps[t],
+                valid_depth_masks[t],
+                intrinsics_px[t],
+                T_world_from_cam[t],
+            )
+            if np.count_nonzero(ok_c) >= 20:
+                pos_traj[t] = np.median(pts_w[ok_c], axis=0)
+                rot_traj[t] = rot_traj[t - 1]
+                pose_valid[t] = True
+
+    # Interpolate occluded gaps smoothly with linear translation + quaternion SLERP
+    valid_idx = np.where(pose_valid)[0]
+    if valid_idx.size >= 2 and valid_idx.size < T:
+        all_t = np.arange(T)
+        for c in range(3):
+            pos_traj[:, c] = np.interp(all_t, valid_idx, pos_traj[valid_idx, c])
+
+        clamped_t = np.clip(all_t, valid_idx[0], valid_idx[-1])
+        slerp = Slerp(valid_idx, Rotation.from_matrix(rot_traj[valid_idx]))
+        rot_traj = slerp(clamped_t).as_matrix()
+
+    return pos_traj, rot_traj, pose_valid
+
+
+def optimize_hand_object_table_trajectories(
+    obj_pos_init: np.ndarray,
+    obj_rot: np.ndarray,
+    col_half_extents: np.ndarray,
+    left_joints_init: np.ndarray,
+    left_verts_init: np.ndarray,
+    left_valid: np.ndarray,
+    right_joints_init: np.ndarray,
+    right_verts_init: np.ndarray,
+    right_valid: np.ndarray,
+    contact_flags: np.ndarray,
+    cfg: PipelineConfig,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run ~150 steps of PyTorch Adam (~1-2s) to eliminate table penetration (`z < 0`),
+    hand-object SDF penetration, and floating grasps while smoothing accelerations.
+
+    Returns `(delta_obj [T, 3], delta_left [T, 3], delta_right [T, 3])`.
+    """
+    import torch
+
+    scfg = cfg.stage4_asset_track_opt
+    T = obj_pos_init.shape[0]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    p_obj0 = torch.tensor(obj_pos_init, dtype=torch.float32, device=device)
+    R_obj = torch.tensor(obj_rot, dtype=torch.float32, device=device)
+    half_ext = torch.tensor(col_half_extents, dtype=torch.float32, device=device)
+
+    lj0 = torch.tensor(left_joints_init, dtype=torch.float32, device=device)
+    rj0 = torch.tensor(right_joints_init, dtype=torch.float32, device=device)
+    lv_valid = torch.tensor(left_valid.astype(bool), dtype=torch.bool, device=device)
+    rv_valid = torch.tensor(right_valid.astype(bool), dtype=torch.bool, device=device)
+
+    # Subsample every 4th MANO vertex for ultra-fast vectorized collision checks + all 21 joints
+    lv0 = torch.tensor(left_verts_init[:, ::4, :], dtype=torch.float32, device=device)
+    rv0 = torch.tensor(right_verts_init[:, ::4, :], dtype=torch.float32, device=device)
+
+    # Precompute 8 local corners of the object's collision box for exact bottom-on-table check
+    signs = torch.tensor(
+        [[-1, -1, -1], [-1, -1, 1], [-1, 1, -1], [-1, 1, 1], [1, -1, -1], [1, -1, 1], [1, 1, -1], [1, 1, 1]],
+        dtype=torch.float32,
+        device=device,
+    )
+    corners_local = signs * half_ext[None, :]  # (8, 3)
+
+    lifted = (p_obj0[:, 2] - p_obj0[0, 2]) > scfg.lift_height_thresh_m
+    active_contact = torch.tensor(contact_flags > 0, dtype=torch.bool, device=device) | lifted
+
+    d_obj = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
+    d_left = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
+    d_right = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
+
+    opt = torch.optim.Adam([d_obj, d_left, d_right], lr=scfg.opt_lr)
+
+    for _ in range(scfg.opt_steps):
+        opt.zero_grad()
+        p_obj = p_obj0 + d_obj
+        lj = lj0 + d_left[:, None, :]
+        rj = rj0 + d_right[:, None, :]
+        lv = lv0 + d_left[:, None, :]
+        rv = rv0 + d_right[:, None, :]
+
+        # 1. Table non-penetration loss (z >= 0 for object corners, z >= 2mm for hand meshes)
+        corners_w = torch.einsum("tij,kj->tki", R_obj, corners_local) + p_obj[:, None, :]
+        loss_table_obj = torch.relu(-corners_w[..., 2]).pow(2).mean()
+
+        loss_table_hand = torch.tensor(0.0, device=device)
+        if lv_valid.any():
+            loss_table_hand = loss_table_hand + torch.relu(0.002 - lv[lv_valid][..., 2]).pow(2).mean()
+        if rv_valid.any():
+            loss_table_hand = loss_table_hand + torch.relu(0.002 - rv[rv_valid][..., 2]).pow(2).mean()
+        loss_table = loss_table_obj + loss_table_hand
+
+        # 2. Hand-Object local-box SDF anti-penetration loss
+        loss_pen = torch.tensor(0.0, device=device)
+        for h_pts, h_val in [(torch.cat([lj, lv], dim=1), lv_valid), (torch.cat([rj, rv], dim=1), rv_valid)]:
+            if h_val.any():
+                rel = h_pts[h_val] - p_obj[h_val][:, None, :]
+                local_pts = torch.einsum("tij,tkj->tki", R_obj[h_val].transpose(1, 2), rel)
+                # Signed distance inside box: outside has max(q) > 0, inside has max(q) < 0
+                q = local_pts.abs() - half_ext[None, None, :]
+                pen_depth = torch.relu(-q.max(dim=-1).values)
+                loss_pen = loss_pen + pen_depth.pow(2).mean()
+
+        # 3. Fingertip contact attraction during grasp / lifted frames
+        loss_contact = torch.tensor(0.0, device=device)
+        if active_contact.any():
+            tip_dists_per_side = []
+            for h_j, h_val in [(lj, lv_valid), (rj, rv_valid)]:
+                mask_c = active_contact & h_val
+                if mask_c.any():
+                    tips = h_j[mask_c][:, FINGERTIP_INDICES, :]  # (Tc, 5, 3)
+                    rel_t = tips - p_obj[mask_c][:, None, :]
+                    loc_t = torch.einsum("tij,tkj->tki", R_obj[mask_c].transpose(1, 2), rel_t)
+                    ext_dist = torch.relu(loc_t.abs() - half_ext[None, None, :]).norm(dim=-1)  # (Tc, 5)
+                    # Pull the 2 closest fingertips (e.g. thumb + index pinch) onto object surface
+                    closest2 = torch.topk(ext_dist, k=2, dim=-1, largest=False).values
+                    tip_dists_per_side.append((mask_c, closest2.pow(2).mean(dim=-1)))
+
+            if len(tip_dists_per_side) == 2:
+                # Only attract whichever hand is actually closer to the active object at each frame
+                both = active_contact & lv_valid & rv_valid
+                if both.any():
+                    l_tips = lj[both][:, FINGERTIP_INDICES, :] - p_obj[both][:, None, :]
+                    r_tips = rj[both][:, FINGERTIP_INDICES, :] - p_obj[both][:, None, :]
+                    l_d = l_tips.norm(dim=-1).min(dim=-1).values
+                    r_d = r_tips.norm(dim=-1).min(dim=-1).values
+                    loss_contact = torch.minimum(l_d, r_d).pow(2).mean()
+            elif len(tip_dists_per_side) == 1:
+                loss_contact = tip_dists_per_side[0][1].mean()
+
+        # 4. Temporal acceleration smoothness + visual observation prior
+        loss_smooth = torch.tensor(0.0, device=device)
+        if T >= 3:
+            acc_obj = p_obj[2:] - 2.0 * p_obj[1:-1] + p_obj[:-2]
+            loss_smooth = loss_smooth + acc_obj.pow(2).mean()
+            if lv_valid.sum() >= 3:
+                acc_l = lj[:, 0][2:] - 2.0 * lj[:, 0][1:-1] + lj[:, 0][:-2]
+                loss_smooth = loss_smooth + acc_l.pow(2).mean()
+            if rv_valid.sum() >= 3:
+                acc_r = rj[:, 0][2:] - 2.0 * rj[:, 0][1:-1] + rj[:, 0][:-2]
+                loss_smooth = loss_smooth + acc_r.pow(2).mean()
+
+        loss_prior = d_obj.pow(2).mean() + d_left.pow(2).mean() + d_right.pow(2).mean()
+
+        total_loss = (
+            scfg.w_table * loss_table
+            + scfg.w_penetration * loss_pen
+            + scfg.w_contact * loss_contact
+            + scfg.w_smooth * loss_smooth
+            + scfg.w_prior * loss_prior
+        )
+        total_loss.backward()
+        opt.step()
+
+    return (
+        d_obj.detach().cpu().numpy(),
+        d_left.detach().cpu().numpy(),
+        d_right.detach().cpu().numpy(),
+    )
+
+
+def process_video_stage4(
+    vid_path: Path,
+    s2_path: Path,
+    s3_path: Path,
+    out_npz: Path,
+    mesh_out_dir: Path,
+    cfg: PipelineConfig,
+    device: str,
+) -> Dict[str, object]:
+    s2_arrays, s2_meta = load_stage_npz(s2_path)
+    s3_arrays, _ = load_stage_npz(s3_path)
+    W = int(s2_meta["width"])
+    scfg = cfg.stage4_asset_track_opt
+
+    obj_pts_0 = s2_arrays["obj_pts_world_0"].astype(np.float64)
+    asset = build_tabletop_object_asset(
+        obj_points_world=obj_pts_0,
+        out_mesh_dir=mesh_out_dir,
+        min_collision_thickness_m=scfg.min_collision_thickness_m,
+        box_fill_ratio_thresh=scfg.box_fill_ratio_thresh,
+        cylinder_circularity_thresh=scfg.cylinder_circularity_thresh,
+        coacd_threshold=scfg.coacd_threshold,
+    )
+
+    frames_rgb, _, _ = read_video_frames(
+        vid_path, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
+    )
+    obj_masks = unpack_bool_masks(s2_arrays["obj_masks_packed"], width=W)
+    left_masks = unpack_bool_masks(s2_arrays["left_masks_packed"], width=W)
+    right_masks = unpack_bool_masks(s2_arrays["right_masks_packed"], width=W)
+    hand_union = left_masks | right_masks
+    valid_depth = unpack_bool_masks(s2_arrays["valid_depth_masks"], width=W)
+    depth_maps = s2_arrays["depth_maps"].astype(np.float32)
+    intrinsics_px = s2_arrays["intrinsics_px"].astype(np.float64)
+    T_world_from_cam = s2_arrays["T_world_from_cam"].astype(np.float64)
+
+    seed_uv_0 = sample_seed_pixels_in_mask(obj_masks[0], valid_depth[0], max_points=scfg.max_track_points)
+    tracks_uv, vis_2d = track_points_2d_spatracker_or_flow(
+        frames_rgb=frames_rgb,
+        seed_uv_0=seed_uv_0,
+        obj_masks=obj_masks,
+        hand_union_masks=hand_union,
+        backend=scfg.tracker_backend,
+        model_id=scfg.spatracker_model_id,
+        device=device,
+    )
+
+    obj_pos_raw, obj_rot, pose_valid = estimate_object_6dof_trajectory(
+        asset=asset,
+        tracks_uv=tracks_uv,
+        vis_2d=vis_2d,
+        obj_masks=obj_masks,
+        hand_union_masks=hand_union,
+        depth_maps=depth_maps,
+        valid_depth_masks=valid_depth,
+        intrinsics_px=intrinsics_px,
+        T_world_from_cam=T_world_from_cam,
+        ransac_thresh_m=scfg.kabsch_ransac_thresh_m,
+        ransac_iters=scfg.kabsch_ransac_iters,
+    )
+
+    l_joints_raw = s3_arrays["left_joints_world"].astype(np.float32)
+    l_verts_raw = s3_arrays["left_verts_world"].astype(np.float32)
+    l_valid = s3_arrays["left_valid"].astype(bool)
+
+    r_joints_raw = s3_arrays["right_joints_world"].astype(np.float32)
+    r_verts_raw = s3_arrays["right_verts_world"].astype(np.float32)
+    r_valid = s3_arrays["right_valid"].astype(bool)
+
+    d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
+        obj_pos_init=obj_pos_raw,
+        obj_rot=obj_rot,
+        col_half_extents=asset.collision_half_extents,
+        left_joints_init=l_joints_raw,
+        left_verts_init=l_verts_raw,
+        left_valid=l_valid,
+        right_joints_init=r_joints_raw,
+        right_verts_init=r_verts_raw,
+        right_valid=r_valid,
+        contact_flags=s2_arrays["contact_flags"],
+        cfg=cfg,
+    )
+
+    obj_pos_opt = obj_pos_raw + d_obj
+    obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
+    l_joints_opt = l_joints_raw + d_left[:, None, :]
+    r_joints_opt = r_joints_raw + d_right[:, None, :]
+
+    asset_dict = asdict(asset)
+    asset_dict["center_world_0"] = asset.center_world_0.tolist()
+    asset_dict["rot_world_0"] = asset.rot_world_0.tolist()
+    asset_dict["visual_half_extents"] = asset.visual_half_extents.tolist()
+    asset_dict["collision_half_extents"] = asset.collision_half_extents.tolist()
+
+    s4_meta = dict(s2_meta)
+    s4_meta["asset"] = asset_dict
+    s4_meta["valid_pose_ratio"] = float(np.mean(pose_valid))
+
+    save_stage_npz(
+        out_npz,
+        arrays={
+            "obj_pos_world": obj_pos_opt.astype(np.float32),
+            "obj_quat_wxyz": obj_quat_wxyz.astype(np.float32),
+            "obj_rot_world": obj_rot.astype(np.float32),
+            "pose_valid": pose_valid.astype(np.uint8),
+            "left_joints_world": l_joints_opt.astype(np.float32),
+            "left_valid": l_valid.astype(np.uint8),
+            "right_joints_world": r_joints_opt.astype(np.float32),
+            "right_valid": r_valid.astype(np.uint8),
+            "contact_flags": s2_arrays["contact_flags"].astype(np.uint8),
+            "T_world_from_cam_0": T_world_from_cam[0].astype(np.float32),
+        },
+        meta=s4_meta,
+    )
+    return s4_meta
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 4: 2.5D/Box Asset + 6DoF Tracking + PyTorch Anti-Penetration")
+    parser.add_argument("--video_dir", type=str, required=True)
+    parser.add_argument("--stage2_dir", type=str, required=True)
+    parser.add_argument("--stage3_dir", type=str, required=True)
+    parser.add_argument("--out_dir", type=str, required=True)
+    parser.add_argument("--config", type=str, default=None)
+    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--num_shards", type=int, default=1)
+    parser.add_argument("--shard_id", type=int, default=0)
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    for vid in tqdm(videos, desc=f"Stage4 Asset+Track+Opt (shard {args.shard_id})"):
+        s2_path = Path(args.stage2_dir) / f"{vid.stem}.npz"
+        s3_path = Path(args.stage3_dir) / f"{vid.stem}.npz"
+        out_npz = out_root / f"{vid.stem}.npz"
+        if not s2_path.exists() or not s3_path.exists() or (out_npz.exists() and not args.overwrite):
+            continue
+
+        mesh_dir = out_root / "meshes" / vid.stem
+        meta = process_video_stage4(
+            vid_path=vid,
+            s2_path=s2_path,
+            s3_path=s3_path,
+            out_npz=out_npz,
+            mesh_out_dir=mesh_dir,
+            cfg=cfg,
+            device=args.device,
+        )
+        tqdm.write(
+            f"[Stage 4] {vid.name}: asset={meta['asset']['geom_kind']} "
+            f"(valid_pose={meta['valid_pose_ratio']*100:.1f}%)."
+        )
+
+
+if __name__ == "__main__":
+    main()

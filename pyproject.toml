@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "real2sim-ego"
+version = "0.1.0"
+description = "Minimal-agent, batch-scalable Egocentric RGB Human Video to MuJoCo Real2Sim pipeline"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pyyaml>=6.0",
+    "opencv-python-headless>=4.8",
+    "trimesh>=4.0",
+    "shapely>=2.0",
+    "tqdm>=4.65",
+]
+
+[project.optional-dependencies]
+sim = [
+    "mujoco>=3.1.0",
+    "coacd>=1.0.5",
+    "imageio[ffmpeg]>=2.31",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

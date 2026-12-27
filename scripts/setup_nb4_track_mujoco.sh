@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Setup script for Kaggle Notebook 4: 2.5D/CoACD Asset + SpaTrackerV2 + PyTorch Opt + Headless MuJoCo (EGL)
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SPATRACKER_DIR="${REPO_ROOT}/third_party/SpaTrackerV2"
+
+pip install -q mujoco coacd trimesh shapely scipy pyyaml opencv-python-headless "imageio[ffmpeg]" tqdm huggingface_hub
+
+mkdir -p "${REPO_ROOT}/third_party"
+if [ ! -d "${SPATRACKER_DIR}" ]; then
+  git clone https://github.com/henry123-boy/SpaTrackerV2.git "${SPATRACKER_DIR}" || true
+fi
+if [ -f "${SPATRACKER_DIR}/requirements.txt" ]; then
+  pip install -q -r "${SPATRACKER_DIR}/requirements.txt" || true
+fi
+
+pip install -q -e "${REPO_ROOT}"
+echo "[NB4 Setup] MuJoCo + CoACD + SpaTrackerV2 + real2sim-ego ready (set MUJOCO_GL=egl for headless render)."

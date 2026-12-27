@@ -1,0 +1,59 @@
+# Default configuration for Real2Sim_Egocentric (V1 Pipeline on Kaggle 2x T4 / 16GB GPU)
+
+video:
+  target_fps: 15.0          # Downsample high-FPS clips for fast throughput (15-30 FPS)
+  max_long_side: 960        # Resize long side while keeping aspect ratio
+
+stage1_egohos:
+  sample_stride: 3          # Run EgoHOS every N frames to find clear hand-object contact
+  min_obj_area_px: 120      # Minimum active object pixel area to accept contact frame
+  min_contact_frames: 2     # Require consecutive/consistent contact detections
+
+stage2_geometry:
+  sam2_model_id: "facebook/sam2.1-hiera-large"
+  moge_model_id: "Ruicheng/moge-2-vitl-normal"   # Fallback: "microsoft/moge-2-vitl-normal"
+  ransac_dist_thresh_m: 0.015                    # 1.5 cm plane inlier threshold
+  ransac_iters: 600
+  normal_cos_thresh: 0.85                        # Group table surface normals
+  central_crop_ratio: 0.85                       # Ignore extreme wide-angle border distortion when fitting table
+
+stage3_hand:
+  backend: "hawor"          # "hawor" (primary 4D) or "wilor" (fast per-frame fallback)
+  hawor_repo_dir: "third_party/HaWoR"
+  mano_dir: "/kaggle/input/mano-models"
+  smooth_window: 7          # Savitzky-Golay window if using fallback per-frame backend
+
+stage4_asset_track_opt:
+  # Asset generation & thin-object handling
+  min_collision_thickness_m: 0.008   # 8 mm minimum thickness to prevent MuJoCo collision tunneling
+  box_fill_ratio_thresh: 0.82        # Fit analytic MuJoCo box if 2D footprint fills >=82% of OBB
+  cylinder_circularity_thresh: 0.86  # Fit analytic cylinder if circularity is high
+  coacd_threshold: 0.06              # Concavity threshold for CoACD convex decomposition
+  default_density_kg_m3: 650.0       # Reasonable rigid plastic/wood density for MuJoCo inertia
+
+  # 6DoF tracking
+  tracker_backend: "spatracker_v2"   # "spatracker_v2" or "flow_moge" (optical-flow + MoGe-2 3D fallback)
+  spatracker_model_id: "Yuxihenry/SpatialTrackerV2-Offline"
+  max_track_points: 256
+  kabsch_ransac_thresh_m: 0.020
+  kabsch_ransac_iters: 250
+
+  # PyTorch Hand-Object-Table refinement (~2s per video)
+  opt_steps: 150
+  opt_lr: 0.005
+  w_table: 50.0             # Hard penalty against hand or object z < 0
+  w_penetration: 25.0       # Push hand vertices out of object SDF interior
+  w_contact: 10.0           # Pull fingertips to object surface during active contact/lift
+  w_smooth: 8.0             # Second-order temporal acceleration smoothness
+  w_prior: 2.0              # Stay close to raw visual observations
+  lift_height_thresh_m: 0.015
+
+stage5_mujoco:
+  timestep_s: 0.002
+  render_preview_mp4: true
+  preview_width: 640
+  preview_height: 480
+  # Auto-Filter thresholds ("majority clean outputs, auto-drop edge failures")
+  max_frame_jump_m: 0.15            # Reject if object center jumps > 15 cm in a single frame
+  max_floating_hand_dist_m: 0.05    # Reject if object lifted > 2 cm while closest hand > 5 cm away
+  min_valid_pose_ratio: 0.70        # Require >= 70% valid tracked frames

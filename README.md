@@ -1,0 +1,65 @@
+# Real2Sim_Egocentric (Human Video $\rightarrow$ MuJoCo)
+
+Minimal-agent, high-throughput **Real2Sim** pipeline tailored for **egocentric RGB human manipulation videos**. Instead of spending hours per clip reconstructing an entire room via iterative VLM/coding agents, this repository reconstructs **only the tabletop plane (`z = 0`), the two interacting human hands (4D MANO), and the active touched object** as clean, collision-stable **MuJoCo (MJCF `.xml`)** simulation scenes.
+
+## Pipeline Architecture (V1 — Optimized for `VS Code -> GitHub -> Kaggle 2x Tesla T4`)
+
+| Stage | Kaggle Notebook | Core Models / Algorithms | Function (1-line summary) | Peak VRAM |
+| :---: | :--- | :--- | :--- | :---: |
+| **1** | `nb1_stage1_egohos.ipynb` | `EgoHOS` + Connected-Component Contact Filter | Locate active contact frame & isolate only the single touched object component. | ~4 GB |
+| **2** | `nb2_stage2_sam2_moge.ipynb` | `SAM 2.1` (Fwd + `reverse=True`) + `MoGe-2` + `RANSAC` | Track 2D masks back to unoccluded Frame 0; recover metric 3D pointmaps & lock tabletop at `z = 0`. | ~4 GB |
+| **3** | `nb3_stage3_hawor.ipynb` | `HaWoR` (primary 4D) / `WiLoR` (fallback) | Track smooth 4D left/right MANO hands (with motion infilling) & align to `MoGe-2`'s `z = 0` table frame. | ~10–14 GB |
+| **4** | `nb4_stage4_5_track_mujoco.ipynb` | `2.5D Extrude / Box / CoACD` + `SpaTrackerV2` + `Kabsch` + `PyTorch Opt` | Build watertight asset (`>= 8mm` collision thickness for thin parts), solve 6DoF trajectory, and eliminate table/object penetration. | ~6–8 GB |
+| **5** | `nb4_stage4_5_track_mujoco.ipynb` | `Auto-Filter` + `MJCF Generator` + `MuJoCo EGL` | Reject noisy edge-case reconstructions, export `scene.xml` + `trajectory.npz`, and render headless `preview.mp4`. | ~1 GB |
+
+## Repository Structure
+
+```text
+Real2Sim_Egocentric/
+├── configs/
+│   └── default.yaml                      # Tunable thresholds, loss weights, and filter gates
+├── src/real2sim_ego/
+│   ├── config.py                         # Dataclass config loader
+│   ├── io_schema.py                      # Single-.npz per-video intermediate archiving (Kaggle-safe)
+│   ├── utils/
+│   │   ├── video.py                      # FPS downsampling, resizing, multi-GPU sharding
+│   │   ├── geometry3d.py                 # RANSAC z=0 plane fitting, table stabilization, Kabsch SE(3)
+│   │   └── mesh_ops.py                   # OBB/Cylinder/2.5D extrusion, >=8mm thin-part clamp, CoACD
+│   └── stages/
+│       ├── stage1_egohos.py              # Stage 1 CLI
+│       ├── stage2_sam2_moge.py           # Stage 2 CLI
+│       ├── stage3_hand_4d.py             # Stage 3 CLI (HaWoR & WiLoR backends)
+│       ├── stage4_asset_track_opt.py     # Stage 4 CLI (Asset + 6DoF + PyTorch Contact Opt)
+│       └── stage5_mujoco_export.py       # Stage 5 CLI (Auto-Filter + MJCF XML + Local 3D Viewer)
+├── scripts/                              # One-command Kaggle environment setup scripts per notebook
+├── notebooks/                            # Thin 2-cell Kaggle runner notebooks (2x T4 parallel sharded)
+└── tests/
+    └── smoke_test_pipeline.py            # Local end-to-end math, optimization, filter & MuJoCo XML test
+```
+
+## Quick Start
+
+### 1. Local Development & Interactive MuJoCo 3D Viewer (Windows / VS Code)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[sim]"
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+# Run end-to-end geometry, anti-penetration optimization & MJCF export smoke test
+python tests/smoke_test_pipeline.py
+
+# Open any exported scene (from local test or downloaded from Kaggle) in interactive 3D MuJoCo viewer
+python -m real2sim_ego.stages.stage5_mujoco_export --view_scene outputs/smoke_mujoco/synthetic_demo
+```
+
+### 2. Running Batch Videos on Kaggle (`2x Tesla T4`)
+
+1. Push this repository to your GitHub account.
+2. Upload `MANO_LEFT.pkl` and `MANO_RIGHT.pkl` once as a **Private Kaggle Dataset** named `mano-models`.
+3. Import the 4 thin notebooks in `notebooks/` into Kaggle (enable **Internet** and **GPU T4 x2**):
+   - Run **Notebook 1** $\rightarrow$ Save Version.
+   - Attach Notebook 1's output to **Notebook 2** $\rightarrow$ Run & Save Version.
+   - Attach Notebook 2's output + `mano-models` to **Notebook 3** $\rightarrow$ Run & Save Version *(after the first run, optionally save `/kaggle/working/hawor_built_wheels` as dataset `hawor-wheels` for 5-second future installs)*.
+   - Attach Notebook 2 & 3 outputs to **Notebook 4** $\rightarrow$ produces filtered `mujoco_scenes/<video>/{scene.xml, trajectory.npz, preview.mp4}` and `batch_filter_report.json`.

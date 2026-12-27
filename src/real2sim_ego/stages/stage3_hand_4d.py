@@ -1,0 +1,375 @@
+"""Stage 3 (Notebook 3): 4D Hand Motion Tracking (`HaWoR` primary, `WiLoR` fallback) + Table Alignment.
+
+Prevents the 'Two World Coordinate Systems Clash' (`HaWoR` DROID-SLAM world vs. `MoGe-2` table world):
+- Extracts temporally smooth, motion-infilled camera-space MANO hand meshes & 21 joints from HaWoR
+  (passing MoGe-2's metric focal length `--img_focal` so perspective projection matches!).
+- Anchors camera-space hand depth along camera rays to MoGe-2's metric depth inside the eroded SAM 2
+  hand mask using a temporally smooth scale factor, then transforms into `T_world_from_cam[t]` so
+  hands sit cleanly on the `z = 0` table plane!
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+import cv2
+import numpy as np
+from scipy.signal import savgol_filter
+from tqdm import tqdm
+
+from real2sim_ego.config import PipelineConfig, load_config
+from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
+from real2sim_ego.stages.stage2_sam2_moge import unpack_bool_masks
+from real2sim_ego.utils.geometry3d import transform_points
+from real2sim_ego.utils.video import list_videos, read_video_frames, write_mp4
+
+
+def align_cam_hand_to_moge_table(
+    verts_cam: np.ndarray,
+    joints_cam: np.ndarray,
+    valid_frames: np.ndarray,
+    hand_masks_2d: np.ndarray,
+    depth_maps_m: np.ndarray,
+    valid_depth_masks: np.ndarray,
+    T_world_from_cam: np.ndarray,
+    smooth_window: int = 9,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Scale camera-space hand ray depth to match MoGe-2 metric depth and map to `z = 0` table world.
+
+    Args:
+        verts_cam: `(T, 778, 3)` float32 in OpenCV camera coords.
+        joints_cam: `(T, 21, 3)` float32 in OpenCV camera coords.
+        valid_frames: `(T,)` bool indicating detected/infilled frames.
+        hand_masks_2d: `(T, H, W)` bool SAM 2 mask for this hand.
+        depth_maps_m: `(T, H, W)` float32 MoGe-2 metric Z depth.
+        valid_depth_masks: `(T, H, W)` bool.
+        T_world_from_cam: `(T, 4, 4)` float32 table-anchored SE(3) transforms.
+    """
+    T = verts_cam.shape[0]
+    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    raw_ratios = np.full(T, np.nan, dtype=np.float64)
+
+    for t in range(T):
+        if not valid_frames[t]:
+            continue
+        # Erode 2D hand mask to sample reliable dorsal/palm depth away from silhouette edges
+        eroded = cv2.erode(hand_masks_2d[t].astype(np.uint8), erode_kernel, iterations=1) > 0
+        usable = eroded & valid_depth_masks[t] & (depth_maps_m[t] > 0.10)
+        if np.count_nonzero(usable) < 30:
+            continue
+        z_moge = float(np.median(depth_maps_m[t][usable]))
+        # Compare against visible front-half surface vertices of the predicted MANO mesh
+        z_hand_pred = float(np.percentile(verts_cam[t, :, 2], 35))
+        if z_hand_pred > 0.05:
+            ratio = z_moge / z_hand_pred
+            if 0.4 <= ratio <= 2.5:
+                raw_ratios[t] = ratio
+
+    # Interpolate & smooth ray-depth scale ratio across the entire clip so occlusion frames never jump
+    finite_idx = np.where(np.isfinite(raw_ratios))[0]
+    if finite_idx.size == 0:
+        smooth_ratios = np.ones(T, dtype=np.float64)
+    elif finite_idx.size < 5:
+        med = float(np.median(raw_ratios[finite_idx]))
+        smooth_ratios = np.full(T, med, dtype=np.float64)
+    else:
+        interp = np.interp(np.arange(T), finite_idx, raw_ratios[finite_idx])
+        win = min(smooth_window, T if T % 2 == 1 else T - 1)
+        if win >= 5:
+            smooth_ratios = savgol_filter(interp, window_length=win, polyorder=2)
+        else:
+            smooth_ratios = interp
+
+    verts_world = np.zeros_like(verts_cam, dtype=np.float32)
+    joints_world = np.zeros_like(joints_cam, dtype=np.float32)
+    for t in range(T):
+        if not valid_frames[t]:
+            continue
+        s = float(smooth_ratios[t])
+        v_c = verts_cam[t].astype(np.float64) * s
+        j_c = joints_cam[t].astype(np.float64) * s
+        verts_world[t] = transform_points(T_world_from_cam[t], v_c).astype(np.float32)
+        joints_world[t] = transform_points(T_world_from_cam[t], j_c).astype(np.float32)
+
+    return verts_world, joints_world
+
+
+def run_hawor_camera_space(
+    frames_rgb: np.ndarray,
+    fps: float,
+    focal_px: float,
+    hawor_repo_dir: Path,
+    tmp_video_path: Path,
+) -> Dict[str, np.ndarray]:
+    """Run `ThunderVVV/HaWoR` in camera-space 4D mode (temporal + motion infiller) using MoGe-2 focal."""
+    write_mp4(tmp_video_path, list(frames_rgb), fps=fps)
+    hawor_repo_dir = hawor_repo_dir.resolve()
+    if str(hawor_repo_dir) not in sys.path:
+        sys.path.insert(0, str(hawor_repo_dir))
+
+    # Execute HaWoR's camera-space pipeline or CLI wrapper saving camera-space MANO vertices/joints
+    helper_dump = tmp_video_path.with_suffix(".hawor_cam.npz")
+    runner_code = f"""
+import sys, os, glob, pickle
+import numpy as np
+import torch
+sys.path.insert(0, r"{hawor_repo_dir}")
+
+# Invoke HaWoR pipeline via its standard demo components in cam mode and export per-frame MANO outputs
+from lib.pipeline.hawor_pipeline import HaWoRPipeline  # standard HaWoR pipeline entrypoint if present
+"""
+    # Because upstream HaWoR demo.py saves sequence predictions under its output cache folder,
+    # we first invoke demo.py `--vis_mode cam --img_focal <focal>` and parse its saved `.npy`/`.pkl` dump,
+    # or use direct module import when available.
+    cmd = [
+        sys.executable,
+        "demo.py",
+        "--video_path",
+        str(tmp_video_path),
+        "--vis_mode",
+        "cam",
+        "--img_focal",
+        f"{focal_px:.2f}",
+    ]
+    proc = subprocess.run(cmd, cwd=str(hawor_repo_dir), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"HaWoR demo.py failed (code {proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+
+    # Locate HaWoR's saved camera-space prediction cache for tmp_video_path.stem
+    return _parse_hawor_output_cache(hawor_repo_dir, tmp_video_path.stem, num_frames=frames_rgb.shape[0])
+
+
+def _parse_hawor_output_cache(hawor_repo_dir: Path, seq_stem: str, num_frames: int) -> Dict[str, np.ndarray]:
+    """Load camera-space left/right hand vertices `(T, 778, 3)` and joints `(T, 21, 3)` from HaWoR cache."""
+    import pickle
+
+    candidates = sorted(hawor_repo_dir.rglob(f"*{seq_stem}*"))
+    data_files = [p for p in candidates if p.suffix in (".pkl", ".npz", ".npy", ".pt")]
+    if not data_files:
+        raise FileNotFoundError(
+            f"HaWoR finished but no output `.pkl`/`.npz`/`.pt` found matching *{seq_stem}* under {hawor_repo_dir}."
+        )
+
+    raw = None
+    for df in data_files:
+        if df.suffix == ".pkl":
+            with open(df, "rb") as f:
+                raw = pickle.load(f)
+            break
+        elif df.suffix == ".npz":
+            raw = dict(np.load(df, allow_pickle=True))
+            break
+        elif df.suffix == ".pt":
+            import torch
+            raw = torch.load(df, map_location="cpu")
+            break
+
+    return _standardize_hand_dict(raw, num_frames=num_frames)
+
+
+def _standardize_hand_dict(raw: object, num_frames: int) -> Dict[str, np.ndarray]:
+    """Normalize HaWoR / MANO output dictionary into standard `(T, 778, 3)` & `(T, 21, 3)` arrays."""
+    T = num_frames
+    out = {
+        "left_verts_cam": np.zeros((T, 778, 3), dtype=np.float32),
+        "left_joints_cam": np.zeros((T, 21, 3), dtype=np.float32),
+        "left_valid": np.zeros(T, dtype=bool),
+        "right_verts_cam": np.zeros((T, 778, 3), dtype=np.float32),
+        "right_joints_cam": np.zeros((T, 21, 3), dtype=np.float32),
+        "right_valid": np.zeros(T, dtype=bool),
+        "faces_right": np.zeros((0, 3), dtype=np.int32),
+        "faces_left": np.zeros((0, 3), dtype=np.int32),
+    }
+    if not isinstance(raw, dict):
+        return out
+
+    for side_key, prefix in [(0, "left"), (1, "right"), ("left", "left"), ("right", "right")]:
+        if side_key in raw and isinstance(raw[side_key], dict):
+            sub = raw[side_key]
+            v = np.asarray(sub.get("verts", sub.get("vertices", [])))
+            j = np.asarray(sub.get("joints", sub.get("keypoints_3d", [])))
+            if v.ndim == 3 and v.shape[1] == 778:
+                n = min(T, v.shape[0])
+                out[f"{prefix}_verts_cam"][:n] = v[:n]
+                out[f"{prefix}_valid"][:n] = np.linalg.norm(v[:n].mean(axis=1), axis=-1) > 1e-5
+            if j.ndim == 3 and j.shape[1] >= 21:
+                n = min(T, j.shape[0])
+                out[f"{prefix}_joints_cam"][:n] = j[:n, :21]
+    if "faces" in raw:
+        f_arr = np.asarray(raw["faces"], dtype=np.int32)
+        out["faces_right"] = f_arr
+        out["faces_left"] = f_arr[:, [0, 2, 1]]
+    return out
+
+
+def run_wilor_fallback(
+    frames_rgb: np.ndarray,
+    focal_px: float,
+    left_masks_2d: np.ndarray,
+    right_masks_2d: np.ndarray,
+    smooth_window: int,
+    device: str,
+) -> Dict[str, np.ndarray]:
+    """Fast zero-SLAM `WiLoR` fallback (`rolpotamias/WiLoR` / `wilor_mini`) + temporal smoothing."""
+    from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import (  # type: ignore
+        WiLoRHandPose3dEstimationPipeline,
+    )
+    import torch
+
+    pipe = WiLoRHandPose3dEstimationPipeline(device=device, dtype=torch.float16)
+    T, H, W, _ = frames_rgb.shape
+
+    out = {
+        "left_verts_cam": np.zeros((T, 778, 3), dtype=np.float32),
+        "left_joints_cam": np.zeros((T, 21, 3), dtype=np.float32),
+        "left_valid": np.zeros(T, dtype=bool),
+        "right_verts_cam": np.zeros((T, 778, 3), dtype=np.float32),
+        "right_joints_cam": np.zeros((T, 21, 3), dtype=np.float32),
+        "right_valid": np.zeros(T, dtype=bool),
+        "faces_right": np.asarray(pipe.mano.faces, dtype=np.int32) if hasattr(pipe, "mano") else np.zeros((0, 3), dtype=np.int32),
+        "faces_left": np.asarray(pipe.mano.faces, dtype=np.int32)[:, [0, 2, 1]] if hasattr(pipe, "mano") else np.zeros((0, 3), dtype=np.int32),
+    }
+
+    for t in range(T):
+        preds = pipe.predict(frames_rgb[t])
+        for p in preds:
+            is_right = bool(p.get("is_right", 1))
+            prefix = "right" if is_right else "left"
+            cam_t = np.asarray(p["wilor_preds"]["pred_cam_t_full"][0], dtype=np.float32)
+            verts = np.asarray(p["wilor_preds"]["pred_vertices"][0], dtype=np.float32) + cam_t[None, :]
+            joints = np.asarray(p["wilor_preds"]["pred_keypoints_3d"][0], dtype=np.float32) + cam_t[None, :]
+            out[f"{prefix}_verts_cam"][t] = verts
+            out[f"{prefix}_joints_cam"][t] = joints[:21]
+            out[f"{prefix}_valid"][t] = True
+
+    # Linearly interpolate short gaps (<= 5 frames) and apply Savitzky-Golay temporal smoothing
+    for prefix in ("left", "right"):
+        valid = out[f"{prefix}_valid"]
+        idx = np.where(valid)[0]
+        if idx.size >= 5:
+            t_all = np.arange(idx[0], idx[-1] + 1)
+            for key, dim2 in [(f"{prefix}_verts_cam", 778), (f"{prefix}_joints_cam", 21)]:
+                arr = out[key]
+                flat = arr[idx].reshape(idx.size, -1)
+                interp_flat = np.vstack(
+                    [np.interp(t_all, idx, flat[:, c]) for c in range(flat.shape[1])]
+                ).T
+                win = min(smooth_window, t_all.size if t_all.size % 2 == 1 else t_all.size - 1)
+                if win >= 5:
+                    interp_flat = savgol_filter(interp_flat, window_length=win, polyorder=2, axis=0)
+                arr[t_all] = interp_flat.reshape(t_all.size, dim2, 3)
+            valid[idx[0] : idx[-1] + 1] = True
+
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 3: 4D Hand Motion (HaWoR primary / WiLoR fallback)")
+    parser.add_argument("--video_dir", type=str, required=True)
+    parser.add_argument("--stage2_dir", type=str, required=True)
+    parser.add_argument("--out_dir", type=str, required=True)
+    parser.add_argument("--backend", type=str, default=None, choices=["hawor", "wilor"])
+    parser.add_argument("--hawor_repo_dir", type=str, default=None)
+    parser.add_argument("--config", type=str, default=None)
+    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--num_shards", type=int, default=1)
+    parser.add_argument("--shard_id", type=int, default=0)
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    backend = args.backend or cfg.stage3_hand.backend
+    hawor_dir = Path(args.hawor_repo_dir or cfg.stage3_hand.hawor_repo_dir)
+
+    videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    for vid in tqdm(videos, desc=f"Stage3 Hands [{backend}] (shard {args.shard_id})"):
+        s2_path = Path(args.stage2_dir) / f"{vid.stem}.npz"
+        out_npz = out_root / f"{vid.stem}.npz"
+        if not s2_path.exists() or (out_npz.exists() and not args.overwrite):
+            continue
+
+        s2_arrays, s2_meta = load_stage_npz(s2_path)
+        W = int(s2_meta["width"])
+        frames_rgb, eff_fps, _ = read_video_frames(
+            vid, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
+        )
+
+        left_masks = unpack_bool_masks(s2_arrays["left_masks_packed"], width=W)
+        right_masks = unpack_bool_masks(s2_arrays["right_masks_packed"], width=W)
+        valid_depth = unpack_bool_masks(s2_arrays["valid_depth_masks"], width=W)
+        depth_maps = s2_arrays["depth_maps"].astype(np.float32)
+        T_world_from_cam = s2_arrays["T_world_from_cam"].astype(np.float64)
+        focal_px = float(np.median(s2_arrays["intrinsics_px"][:, 0, 0]))
+
+        if backend == "hawor":
+            tmp_mp4 = out_root / f"_tmp_{vid.stem}.mp4"
+            try:
+                hand_cam = run_hawor_camera_space(
+                    frames_rgb, fps=eff_fps, focal_px=focal_px, hawor_repo_dir=hawor_dir, tmp_video_path=tmp_mp4
+                )
+            finally:
+                tmp_mp4.unlink(missing_ok=True)
+        else:
+            hand_cam = run_wilor_fallback(
+                frames_rgb,
+                focal_px=focal_px,
+                left_masks_2d=left_masks,
+                right_masks_2d=right_masks,
+                smooth_window=cfg.stage3_hand.smooth_window,
+                device=args.device,
+            )
+
+        l_verts_w, l_joints_w = align_cam_hand_to_moge_table(
+            hand_cam["left_verts_cam"],
+            hand_cam["left_joints_cam"],
+            hand_cam["left_valid"],
+            left_masks,
+            depth_maps,
+            valid_depth,
+            T_world_from_cam,
+        )
+        r_verts_w, r_joints_w = align_cam_hand_to_moge_table(
+            hand_cam["right_verts_cam"],
+            hand_cam["right_joints_cam"],
+            hand_cam["right_valid"],
+            right_masks,
+            depth_maps,
+            valid_depth,
+            T_world_from_cam,
+        )
+
+        s3_meta = dict(s2_meta)
+        s3_meta["hand_backend"] = backend
+        s3_meta["left_valid_frames"] = int(np.count_nonzero(hand_cam["left_valid"]))
+        s3_meta["right_valid_frames"] = int(np.count_nonzero(hand_cam["right_valid"]))
+
+        save_stage_npz(
+            out_npz,
+            arrays={
+                "left_verts_world": l_verts_w.astype(np.float16),
+                "left_joints_world": l_joints_w.astype(np.float32),
+                "left_valid": hand_cam["left_valid"].astype(np.uint8),
+                "right_verts_world": r_verts_w.astype(np.float16),
+                "right_joints_world": r_joints_w.astype(np.float32),
+                "right_valid": hand_cam["right_valid"].astype(np.uint8),
+                "faces_right": hand_cam["faces_right"].astype(np.int32),
+                "faces_left": hand_cam["faces_left"].astype(np.int32),
+            },
+            meta=s3_meta,
+        )
+        tqdm.write(
+            f"[Stage 3] {vid.name}: aligned hands to z=0 table "
+            f"(L={s3_meta['left_valid_frames']}f, R={s3_meta['right_valid_frames']}f)."
+        )
+
+
+if __name__ == "__main__":
+    main()

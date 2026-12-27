@@ -1,0 +1,253 @@
+"""Stage 1 (Notebook 1): EgoHOS active-object & hand contact discovery.
+
+Runs in an isolated legacy environment (mmcv-full==1.6.0 / MMSegmentation v0.x) to locate:
+1. Which frames contain active hand-object physical contact.
+2. The single connected component of the active object actually touching the hand (preventing mask
+   bleed across grids of identical neighboring parts on the table).
+3. Clean initial masks & bounding boxes for SAM 2 bidirectional propagation in Stage 2.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+import cv2
+import numpy as np
+from tqdm import tqdm
+
+from real2sim_ego.config import load_config
+from real2sim_ego.io_schema import save_stage_npz
+from real2sim_ego.utils.video import list_videos, read_video_frames
+
+
+def mask_to_xyxy(mask: np.ndarray) -> np.ndarray:
+    """Return `[x1, y1, x2, y2]` float32 bounding box for a binary mask, or zeros if empty."""
+    ys, xs = np.where(mask > 0)
+    if xs.size == 0:
+        return np.zeros(4, dtype=np.float32)
+    return np.array([xs.min(), ys.min(), xs.max(), ys.max()], dtype=np.float32)
+
+
+def isolate_touched_component(
+    obj_mask: np.ndarray,
+    hand_union_mask: np.ndarray,
+    min_area_px: int = 120,
+) -> Tuple[np.ndarray, float]:
+    """Keep only the active-object connected component closest to / touching the hand mask.
+
+    Solves the 'grid of 30 identical parts' issue where semantic segmentation can highlight
+    adjacent untouched parts slightly.
+    """
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (obj_mask > 0).astype(np.uint8), connectivity=8
+    )
+    if num_labels <= 1:
+        return np.zeros_like(obj_mask, dtype=np.uint8), 0.0
+
+    # Dilate hand mask slightly (7px) to measure boundary contact overlap
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    hand_dilated = cv2.dilate((hand_union_mask > 0).astype(np.uint8), kernel, iterations=1)
+
+    best_score = -1.0
+    best_cc = 0
+    for cc_id in range(1, num_labels):
+        area = int(stats[cc_id, cv2.CC_STAT_AREA])
+        if area < min_area_px:
+            continue
+        comp = (labels == cc_id).astype(np.uint8)
+        contact_overlap = int(np.count_nonzero(comp & hand_dilated))
+        if contact_overlap == 0:
+            continue
+        # Score favors strong contact boundary plus compact visible object area
+        score = float(contact_overlap) * 10.0 + min(float(area), 25000.0) * 0.05
+        if score > best_score:
+            best_score = score
+            best_cc = cc_id
+
+    if best_cc == 0:
+        return np.zeros_like(obj_mask, dtype=np.uint8), 0.0
+    return (labels == best_cc).astype(np.uint8), best_score
+
+
+class EgoHOSAdapter:
+    """Thin wrapper around `owenzlz/EgoHOS` MMSegmentation segmentors."""
+
+    def __init__(self, egohos_root: str | Path, device: str = "cuda:0") -> None:
+        from mmseg.apis import inference_segmentor, init_segmentor  # type: ignore
+
+        self._infer_fn = inference_segmentor
+        root = Path(egohos_root) / "mmsegmentation"
+        work_dirs = root / "work_dirs"
+
+        hands_dir = self._find_subdir(work_dirs, ["seg_twohands_ccda", "seg_twohands"])
+        obj1_dir = self._find_subdir(work_dirs, ["twohands_to_obj1_ccda", "seg_obj1_ccda", "obj1"])
+
+        self.hand_model = init_segmentor(
+            str(self._find_file(hands_dir, "*.py")),
+            str(self._find_file(hands_dir, "*.pth")),
+            device=device,
+        )
+        self.obj1_model = init_segmentor(
+            str(self._find_file(obj1_dir, "*.py")),
+            str(self._find_file(obj1_dir, "*.pth")),
+            device=device,
+        )
+
+    @staticmethod
+    def _find_subdir(parent: Path, candidates: list[str]) -> Path:
+        for name in candidates:
+            p = parent / name
+            if p.exists():
+                return p
+        matches = [p for p in parent.glob("*") if p.is_dir() and any(c in p.name for c in candidates)]
+        if not matches:
+            raise FileNotFoundError(f"Could not find EgoHOS checkpoint folder in {parent} matching {candidates}")
+        return matches[0]
+
+    @staticmethod
+    def _find_file(folder: Path, pattern: str) -> Path:
+        files = sorted(folder.glob(pattern))
+        if not files:
+            raise FileNotFoundError(f"No file matching {pattern} inside {folder}")
+        return files[0]
+
+    def predict_frame(self, frame_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return `(left_hand_mask, right_hand_mask, active_obj1_mask)` as uint8 `{0, 1}` arrays."""
+        frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        hand_pred = np.asarray(self._infer_fn(self.hand_model, frame_bgr)[0])
+        left_mask = (hand_pred == 1).astype(np.uint8)
+        right_mask = (hand_pred == 2).astype(np.uint8)
+
+        # EgoHOS obj1 models either take raw BGR or 4/5-channel input depending on config;
+        # standard `seg_obj1_ccda` takes BGR directly via inference_segmentor.
+        obj_pred = np.asarray(self._infer_fn(self.obj1_model, frame_bgr)[0])
+        obj1_mask = (obj_pred > 0).astype(np.uint8)
+        return left_mask, right_mask, obj1_mask
+
+
+def process_video_stage1(
+    video_path: Path,
+    out_npz_path: Path,
+    adapter: EgoHOSAdapter,
+    target_fps: float,
+    max_long_side: int,
+    sample_stride: int,
+    min_obj_area_px: int,
+) -> Dict[str, object]:
+    frames_rgb, eff_fps, orig_indices = read_video_frames(
+        video_path, target_fps=target_fps, max_long_side=max_long_side
+    )
+    T, H, W, _ = frames_rgb.shape
+
+    contact_flags = np.zeros(T, dtype=np.uint8)
+    best_contact_score = -1.0
+    best_contact_t = -1
+    best_obj_mask = np.zeros((H, W), dtype=np.uint8)
+
+    best_left_area = 0
+    best_left_t = -1
+    best_left_mask = np.zeros((H, W), dtype=np.uint8)
+
+    best_right_area = 0
+    best_right_t = -1
+    best_right_mask = np.zeros((H, W), dtype=np.uint8)
+
+    for t in range(0, T, max(1, sample_stride)):
+        l_mask, r_mask, o_mask = adapter.predict_frame(frames_rgb[t])
+
+        l_area = int(np.count_nonzero(l_mask))
+        r_area = int(np.count_nonzero(r_mask))
+        if l_area > best_left_area and l_area >= 100:
+            best_left_area = l_area
+            best_left_t = t
+            best_left_mask = l_mask
+        if r_area > best_right_area and r_area >= 100:
+            best_right_area = r_area
+            best_right_t = t
+            best_right_mask = r_mask
+
+        touched_obj, score = isolate_touched_component(
+            o_mask, (l_mask | r_mask), min_area_px=min_obj_area_px
+        )
+        if score > 0:
+            contact_flags[t] = 1
+            # Fill neighboring unsampled stride frames with tentative contact flag
+            lo = max(0, t - sample_stride // 2)
+            hi = min(T, t + sample_stride // 2 + 1)
+            contact_flags[lo:hi] = 1
+            if score > best_contact_score:
+                best_contact_score = score
+                best_contact_t = t
+                best_obj_mask = touched_obj
+
+    meta = {
+        "video_name": video_path.stem,
+        "video_filename": video_path.name,
+        "fps": eff_fps,
+        "num_frames": int(T),
+        "height": int(H),
+        "width": int(W),
+        "contact_frame_idx": int(best_contact_t),
+        "left_init_frame_idx": int(best_left_t),
+        "right_init_frame_idx": int(best_right_t),
+        "has_valid_contact": bool(best_contact_t >= 0),
+    }
+
+    arrays = {
+        "orig_frame_indices": np.asarray(orig_indices, dtype=np.int32),
+        "contact_flags": contact_flags,
+        "contact_obj_mask": best_obj_mask,
+        "contact_obj_box_xyxy": mask_to_xyxy(best_obj_mask),
+        "left_hand_mask_init": best_left_mask,
+        "left_hand_box_xyxy": mask_to_xyxy(best_left_mask),
+        "right_hand_mask_init": best_right_mask,
+        "right_hand_box_xyxy": mask_to_xyxy(best_right_mask),
+    }
+    save_stage_npz(out_npz_path, arrays=arrays, meta=meta)
+    return meta
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 1: EgoHOS active object & hand contact discovery")
+    parser.add_argument("--video_dir", type=str, required=True, help="Directory of input RGB videos")
+    parser.add_argument("--out_dir", type=str, required=True, help="Output folder for stage1 .npz files")
+    parser.add_argument("--egohos_dir", type=str, default="third_party/EgoHOS", help="Path to cloned EgoHOS repo")
+    parser.add_argument("--config", type=str, default=None, help="Optional YAML config path")
+    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--num_shards", type=int, default=1, help="Total GPU shards (set 2 on Kaggle 2x T4)")
+    parser.add_argument("--shard_id", type=int, default=0, help="Current shard index [0..num_shards-1]")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
+    if not videos:
+        print(f"[Stage 1] No videos found in {args.video_dir} for shard {args.shard_id}/{args.num_shards}.")
+        return
+
+    adapter: Optional[EgoHOSAdapter] = None
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    for vid in tqdm(videos, desc=f"Stage1 EgoHOS (shard {args.shard_id})"):
+        out_npz = out_root / f"{vid.stem}.npz"
+        if out_npz.exists() and not args.overwrite:
+            continue
+        if adapter is None:
+            adapter = EgoHOSAdapter(args.egohos_dir, device=args.device)
+        meta = process_video_stage1(
+            video_path=vid,
+            out_npz_path=out_npz,
+            adapter=adapter,
+            target_fps=cfg.video.target_fps,
+            max_long_side=cfg.video.max_long_side,
+            sample_stride=cfg.stage1_egohos.sample_stride,
+            min_obj_area_px=cfg.stage1_egohos.min_obj_area_px,
+        )
+        status = "OK" if meta["has_valid_contact"] else "NO_CONTACT"
+        tqdm.write(f"[Stage 1] {vid.name}: {status} (contact_frame={meta['contact_frame_idx']})")
+
+
+if __name__ == "__main__":
+    main()
