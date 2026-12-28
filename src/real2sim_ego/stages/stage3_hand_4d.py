@@ -132,10 +132,20 @@ def run_hawor_camera_space(
     # Stub `lib.vis.renderer` so PyTorch3D is never required during headless geometry extraction
     if "lib.vis.renderer" not in sys.modules:
         stub_mod = types.ModuleType("lib.vis.renderer")
+        H_img, W_img = frames_rgb.shape[1], frames_rgb.shape[2]
 
         class _DummyRenderer:
             def __init__(self, *args, **kwargs):
-                pass
+                self.H = int(kwargs.get("height", H_img))
+                self.W = int(kwargs.get("width", W_img))
+
+            def create_camera_from_cv(self, *args, **kwargs):
+                return None, None
+
+            def __getattr__(self, name):
+                def _noop(*args, **kwargs):
+                    return np.zeros((self.H, self.W, 3), dtype=np.uint8)
+                return _noop
 
         stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
         sys.modules["lib.vis.renderer"] = stub_mod
@@ -175,7 +185,7 @@ def run_hawor_camera_space(
             img_focal=float(focal_px),
             checkpoint=str(ckpt),
             infiller_weight=str(infiller),
-            vis_mode="cam",
+            vis_mode="world",  # Skips PyTorch3D cam-view rendering inside hawor_motion_estimation!
         )
         start_idx, end_idx, seq_folder, _ = detect_track_video(hawor_args)
         seq_folder_path = Path(seq_folder)
@@ -277,11 +287,32 @@ def _standardize_hand_dict(
         out["faces_right"] = f_arr
         out["faces_left"] = f_arr[:, [0, 2, 1]]
 
+    # Print concise schema summary if standard keys didn't match so we can map HaWoR's exact output immediately
     if not (np.any(out["left_valid"]) or np.any(out["right_valid"])):
         saved = []
         if seq_folder is not None:
-            saved = sorted(p.relative_to(seq_folder).as_posix() for p in seq_folder.rglob("*") if p.is_file() and p.suffix in (".npy", ".npz", ".pkl", ".pt"))
-        print(f"[Stage 3][HaWoR debug] keys={list(raw.keys())}, saved_files={saved[:12]}")
+            saved = sorted(
+                p.relative_to(seq_folder).as_posix()
+                for p in seq_folder.rglob("*")
+                if p.is_file() and p.suffix in (".npy", ".npz", ".pkl", ".pt")
+            )
+        sample_info = {}
+        for k in list(raw.keys())[:4]:
+            v = raw[k]
+            if isinstance(v, dict):
+                sample_info[str(k)] = {
+                    str(sk): (type(sv).__name__, getattr(sv, "shape", len(sv) if hasattr(sv, "__len__") else None))
+                    for sk, sv in list(v.items())[:8]
+                }
+            elif isinstance(v, (list, tuple)) and len(v) > 0:
+                first = v[0]
+                if isinstance(first, dict):
+                    sample_info[str(k)] = f"list[{len(v)}] of dict keys={list(first.keys())[:8]}"
+                else:
+                    sample_info[str(k)] = f"{type(v).__name__}[{len(v)}] of {type(first).__name__}"
+            else:
+                sample_info[str(k)] = (type(v).__name__, getattr(v, "shape", None))
+        print(f"[Stage 3][HaWoR debug] schema={sample_info}, saved_files={saved[:12]}")
     return out
 
 
