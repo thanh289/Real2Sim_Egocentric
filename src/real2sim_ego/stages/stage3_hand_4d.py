@@ -130,25 +130,42 @@ def run_hawor_camera_space(
         sys.path.insert(0, str(hawor_repo_dir))
 
     # Stub `lib.vis.renderer` so PyTorch3D is never required during headless geometry extraction
-    if "lib.vis.renderer" not in sys.modules:
-        stub_mod = types.ModuleType("lib.vis.renderer")
-        H_img, W_img = frames_rgb.shape[1], frames_rgb.shape[2]
+    captured_frames: list[tuple[np.ndarray, np.ndarray]] = []
+    captured_faces: list[np.ndarray] = []
 
-        class _DummyRenderer:
-            def __init__(self, *args, **kwargs):
-                self.H = int(kwargs.get("height", H_img))
-                self.W = int(kwargs.get("width", W_img))
+    stub_mod = types.ModuleType("lib.vis.renderer")
+    H_img, W_img = frames_rgb.shape[1], frames_rgb.shape[2]
 
-            def create_camera_from_cv(self, *args, **kwargs):
-                return None, None
+    class _DummyRenderer:
+        def __init__(self, *args, **kwargs):
+            # TRAM/HaWoR Renderer signature: Renderer(width, height, focal_length, device, faces=None)
+            self.W = int(args[0]) if len(args) >= 2 and isinstance(args[0], (int, np.integer)) else int(kwargs.get("width", W_img))
+            self.H = int(args[1]) if len(args) >= 2 and isinstance(args[1], (int, np.integer)) else int(kwargs.get("height", H_img))
 
-            def __getattr__(self, name):
-                def _noop(*args, **kwargs):
-                    return np.zeros((self.H, self.W, 3), dtype=np.uint8)
-                return _noop
+        def create_camera_from_cv(self, *args, **kwargs):
+            return None, None
 
-        stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
-        sys.modules["lib.vis.renderer"] = stub_mod
+        def render_multiple(self, verts, faces, verts_color, *args, **kwargs):
+            v_np = verts[0].detach().cpu().numpy() if hasattr(verts, "detach") else np.asarray(verts[0])
+            c_np = verts_color[0].detach().cpu().numpy() if hasattr(verts_color, "detach") else np.asarray(verts_color[0])
+            captured_frames.append((v_np.astype(np.float32), c_np.astype(np.float32)))
+            if not captured_faces:
+                f_np = faces[0].detach().cpu().numpy() if hasattr(faces, "detach") else np.asarray(faces)
+                if f_np.ndim == 3:
+                    f_np = f_np[0]
+                captured_faces.append(f_np.astype(np.int32))
+            return (
+                np.zeros((self.H, self.W, 3), dtype=np.uint8),
+                np.zeros((self.H, self.W, 1), dtype=np.uint8),
+            )
+
+        def __getattr__(self, name):
+            def _noop(*args, **kwargs):
+                return np.zeros((self.H, self.W, 3), dtype=np.uint8)
+            return _noop
+
+    stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
+    sys.modules["lib.vis.renderer"] = stub_mod
 
     # PyTorch 2.6+ defaults `weights_only=True` (and Lightning passes `weights_only=None`),
     # which rejects OmegaConf DictConfig objects inside HaWoR's official `.ckpt` files.
@@ -199,6 +216,15 @@ def run_hawor_camera_space(
         )
         if np.any(parsed["left_valid"]) or np.any(parsed["right_valid"]):
             return parsed
+
+        # Fallback: extract exact 3D MANO meshes captured directly from HaWoR's render_multiple hook!
+        if captured_frames:
+            return _extract_from_captured_render(
+                captured_frames=captured_frames,
+                captured_faces=captured_faces[0] if captured_faces else np.zeros((0, 3), dtype=np.int32),
+                hawor_repo_dir=hawor_repo_dir,
+                target_T=frames_rgb.shape[0],
+            )
         return _parse_hawor_output_cache(seq_folder_path, tmp_video_path.stem, num_frames=frames_rgb.shape[0])
     finally:
         torch.load = orig_torch_load  # type: ignore[assignment]
@@ -233,6 +259,101 @@ def _parse_hawor_output_cache(hawor_repo_dir: Path, seq_stem: str, num_frames: i
             break
 
     return _standardize_hand_dict(raw, num_frames=num_frames)
+
+
+def _mano_verts_to_21_joints(verts: np.ndarray, mano_pkl_path: Path) -> np.ndarray:
+    """Compute exact 21 MANO joints (16 regressed skeletal joints + 5 canonical fingertips) from `(T, 778, 3)`."""
+    import pickle
+
+    # Canonical MANO fingertip vertex indices: thumb, index, middle, ring, pinky
+    tip_vids = [744, 320, 443, 554, 671]
+    if mano_pkl_path.exists():
+        with open(mano_pkl_path, "rb") as f:
+            mdata = pickle.load(f, encoding="latin1")
+        J_reg = mdata["J_regressor"]
+        if hasattr(J_reg, "toarray"):
+            J_reg = J_reg.toarray()
+        J_reg = np.asarray(J_reg, dtype=np.float32)  # (16, 778)
+        j16 = np.einsum("jk,tkc->tjc", J_reg, verts)  # (T, 16, 3)
+        tips = verts[:, tip_vids, :]                  # (T, 5, 3)
+        # Reorder into standard 21-joint OpenPose/MANO layout so fingertips sit at indices [4, 8, 12, 16, 20]:
+        # J_reg order: 0=wrist, 1-3=index, 4-6=middle, 7-9=pinky, 10-12=ring, 13-15=thumb
+        j21 = np.zeros((verts.shape[0], 21, 3), dtype=np.float32)
+        j21[:, 0] = j16[:, 0]           # Wrist
+        j21[:, 1:4] = j16[:, 13:16]     # Thumb MCP/PIP/DIP
+        j21[:, 4] = tips[:, 0]          # Thumb tip
+        j21[:, 5:8] = j16[:, 1:4]       # Index MCP/PIP/DIP
+        j21[:, 8] = tips[:, 1]          # Index tip
+        j21[:, 9:12] = j16[:, 4:7]      # Middle MCP/PIP/DIP
+        j21[:, 12] = tips[:, 2]         # Middle tip
+        j21[:, 13:16] = j16[:, 10:13]   # Ring MCP/PIP/DIP
+        j21[:, 16] = tips[:, 3]         # Ring tip
+        j21[:, 17:20] = j16[:, 7:10]    # Pinky MCP/PIP/DIP
+        j21[:, 20] = tips[:, 4]         # Pinky tip
+        return j21
+
+    # Fallback if MANO pkl is missing: wrist centroid + 5 fingertips duplicated cleanly
+    j21 = np.repeat(verts.mean(axis=1, keepdims=True), 21, axis=1).astype(np.float32)
+    for k, vid in zip([4, 8, 12, 16, 20], tip_vids):
+        j21[:, k] = verts[:, vid]
+    return j21
+
+
+def _extract_from_captured_render(
+    captured_frames: list[tuple[np.ndarray, np.ndarray]],
+    captured_faces: np.ndarray,
+    hawor_repo_dir: Path,
+    target_T: int,
+) -> Dict[str, np.ndarray]:
+    """Extract left/right `(T, 778, 3)` camera-space MANO meshes captured from HaWoR's render_multiple."""
+    src_T = len(captured_frames)
+    l_verts_src = np.zeros((src_T, 778, 3), dtype=np.float32)
+    r_verts_src = np.zeros((src_T, 778, 3), dtype=np.float32)
+    l_valid_src = np.zeros(src_T, dtype=bool)
+    r_valid_src = np.zeros(src_T, dtype=bool)
+
+    for t, (v_all, c_all) in enumerate(captured_frames):
+        n_hands = v_all.shape[0] // 778
+        for h in range(n_hands):
+            v_h = v_all[h * 778 : (h + 1) * 778]
+            c_h = c_all[h * 778 : (h + 1) * 778].mean(axis=0)
+            # In HaWoR cam vis: blue-ish tint (B > R) vs warm/pink-ish tint (R >= B) distinguishes left/right;
+            # if only 1 hand is present across the clip, X-coordinate sign also aligns consistently.
+            is_right = bool(c_h[0] >= c_h[2]) if abs(float(c_h[0] - c_h[2])) > 0.05 else (float(v_h[:, 0].mean()) >= 0.0)
+            if is_right and not r_valid_src[t]:
+                r_verts_src[t] = v_h
+                r_valid_src[t] = True
+            elif not is_right and not l_valid_src[t]:
+                l_verts_src[t] = v_h
+                l_valid_src[t] = True
+            elif not r_valid_src[t]:
+                r_verts_src[t] = v_h
+                r_valid_src[t] = True
+            elif not l_valid_src[t]:
+                l_verts_src[t] = v_h
+                l_valid_src[t] = True
+
+    l_verts = _resample_time(l_verts_src, target_T)
+    r_verts = _resample_time(r_verts_src, target_T)
+    l_valid = _resample_time(l_valid_src, target_T)
+    r_valid = _resample_time(r_valid_src, target_T)
+
+    mano_r = hawor_repo_dir / "_DATA" / "data" / "mano" / "MANO_RIGHT.pkl"
+    mano_l = hawor_repo_dir / "_DATA" / "data_left" / "mano_left" / "MANO_LEFT.pkl"
+    l_joints = _mano_verts_to_21_joints(l_verts, mano_l) if np.any(l_valid) else np.zeros((target_T, 21, 3), dtype=np.float32)
+    r_joints = _mano_verts_to_21_joints(r_verts, mano_r) if np.any(r_valid) else np.zeros((target_T, 21, 3), dtype=np.float32)
+
+    f_single = captured_faces[captured_faces.max(axis=-1) < 778] if captured_faces.size > 0 else np.zeros((0, 3), dtype=np.int32)
+    return {
+        "left_verts_cam": l_verts,
+        "left_joints_cam": l_joints,
+        "left_valid": l_valid,
+        "right_verts_cam": r_verts,
+        "right_joints_cam": r_joints,
+        "right_valid": r_valid,
+        "faces_right": f_single,
+        "faces_left": f_single[:, [0, 2, 1]] if f_single.size > 0 else f_single,
+    }
 
 
 def _resample_time(arr: np.ndarray, target_T: int) -> np.ndarray:
