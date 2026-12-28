@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
@@ -120,7 +120,11 @@ def _run_spatracker_v2_2d(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run `Yuxihenry/SpatialTrackerV2-Offline` on `(T, H, W, 3)` video with Frame-0 seed queries."""
     import torch
-    from predictor import Predictor  # type: ignore
+
+    try:
+        from models.SpaTrackV2.models.predictor import Predictor  # type: ignore
+    except ImportError:
+        from predictor import Predictor  # type: ignore
 
     model = Predictor.from_pretrained(model_id).to(device).eval()
     video_t = (
@@ -197,6 +201,22 @@ def _run_lk_flow_tracker(
     return tracks, vis
 
 
+def extract_object_rgb_color(frame_rgb_0: np.ndarray, obj_mask_0: np.ndarray) -> list[float]:
+    """Extract vivid median RGB color `[r, g, b]` in `[0, 1]` from interior pixels of Frame-0 object mask."""
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    inner = cv2.erode(obj_mask_0.astype(np.uint8), erode_k, iterations=1) > 0
+    if np.count_nonzero(inner) < 20:
+        inner = obj_mask_0 > 0
+    if np.count_nonzero(inner) == 0:
+        return [0.88, 0.52, 0.20]
+    pixels = frame_rgb_0[inner].astype(np.float32) / 255.0
+    # Use 65th-percentile brightness pixels to avoid dark shadow underside making colors muddy
+    lum = 0.299 * pixels[:, 0] + 0.587 * pixels[:, 1] + 0.114 * pixels[:, 2]
+    bright = pixels[lum >= np.percentile(lum, 30)]
+    med = np.median(bright if bright.shape[0] > 0 else pixels, axis=0)
+    return [float(np.clip(med[0], 0.08, 0.96)), float(np.clip(med[1], 0.08, 0.96)), float(np.clip(med[2], 0.08, 0.96))]
+
+
 def estimate_object_6dof_trajectory(
     asset: ObjectAssetSpec,
     tracks_uv: np.ndarray,
@@ -207,10 +227,19 @@ def estimate_object_6dof_trajectory(
     valid_depth_masks: np.ndarray,
     intrinsics_px: np.ndarray,
     T_world_from_cam: np.ndarray,
+    left_joints_world: Optional[np.ndarray] = None,
+    left_valid: Optional[np.ndarray] = None,
+    right_joints_world: Optional[np.ndarray] = None,
+    right_valid: Optional[np.ndarray] = None,
     ransac_thresh_m: float = 0.020,
     ransac_iters: int = 250,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Solve `(T, 3)` object positions and `(T, 3, 3)` rotations in table world coordinates."""
+    """Solve `(T, 3)` object positions and `(T, 3, 3)` rotations in table world coordinates.
+
+    Handles small objects heavily occluded during hand transport by locking a rigid grasp offset
+    to the grasping hand's pinch center `(thumb_tip + index_tip)/2` whenever visible object pixels
+    drop out mid-grasp, then snapping back to unoccluded 3D mask depth upon placement.
+    """
     T = depth_maps.shape[0]
     pos_traj = np.repeat(asset.center_world_0[None, :], T, axis=0).astype(np.float64)
     rot_traj = np.repeat(asset.rot_world_0[None, :, :], T, axis=0).astype(np.float64)
@@ -221,19 +250,31 @@ def estimate_object_6dof_trajectory(
         pts_w_0, ok_0 = backproject_pixels_to_world(
             tracks_uv[0], depth_maps[0], valid_depth_masks[0], intrinsics_px[0], T_world_from_cam[0]
         )
-        # Express seed points in the object's canonical local frame at t=0
         pts_local_0 = (pts_w_0 - asset.center_world_0[None, :]) @ asset.rot_world_0
     else:
         ok_0 = np.zeros(0, dtype=bool)
         pts_local_0 = np.zeros((0, 3), dtype=np.float64)
 
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    grasp_side: Optional[str] = None
+    grasp_offset = np.zeros(3, dtype=np.float64)
+
+    def _pinch_center(side: str, frame_i: int) -> Optional[np.ndarray]:
+        if side == "left" and left_joints_world is not None and left_valid is not None and left_valid[frame_i]:
+            return 0.5 * (left_joints_world[frame_i, 4] + left_joints_world[frame_i, 8]).astype(np.float64)
+        if side == "right" and right_joints_world is not None and right_valid is not None and right_valid[frame_i]:
+            return 0.5 * (right_joints_world[frame_i, 4] + right_joints_world[frame_i, 8]).astype(np.float64)
+        return None
+
     for t in range(1, T):
+        # 1. Try 6DoF rigid Kabsch RANSAC on visible 3D point tracks
+        solved_t = False
         if tracks_uv.shape[1] >= 3:
             pts_w_t, ok_t = backproject_pixels_to_world(
                 tracks_uv[t], depth_maps[t], valid_depth_masks[t], intrinsics_px[t], T_world_from_cam[t]
             )
             usable = ok_0 & vis_2d[t] & ok_t
-            if np.count_nonzero(usable) >= 4:
+            if np.count_nonzero(usable) >= 6:
                 R_t, p_t, inliers = kabsch_ransac_se3(
                     pts_local_0[usable],
                     pts_w_t[usable],
@@ -241,38 +282,76 @@ def estimate_object_6dof_trajectory(
                     num_iters=ransac_iters,
                     rng_seed=t,
                 )
-                if np.count_nonzero(inliers) >= 3:
+                if np.count_nonzero(inliers) >= 5:
                     rot_traj[t] = R_t
                     pos_traj[t] = p_t
                     pose_valid[t] = True
-                    continue
+                    solved_t = True
 
-        # Fallback when dense point tracks drop out: track 3D centroid shift of unoccluded object mask
-        visible_obj = obj_masks[t] & (~hand_union_masks[t]) & valid_depth_masks[t]
-        if np.count_nonzero(visible_obj) >= 30:
-            ys, xs = np.where(visible_obj)
-            if xs.size > 400:
-                sub = np.linspace(0, xs.size - 1, 400, dtype=int)
-                xs, ys = xs[sub], ys[sub]
-            pts_w, ok_c = backproject_pixels_to_world(
-                np.stack([xs, ys], axis=-1).astype(np.float32),
-                depth_maps[t],
-                valid_depth_masks[t],
-                intrinsics_px[t],
-                T_world_from_cam[t],
-            )
-            if np.count_nonzero(ok_c) >= 20:
-                pos_traj[t] = np.median(pts_w[ok_c], axis=0)
-                rot_traj[t] = rot_traj[t - 1]
-                pose_valid[t] = True
+        # 2. Unoccluded SAM-2 3D mask centroid (compensating for center-vs-top-surface height offset)
+        if not solved_t:
+            vis_obj = (cv2.erode(obj_masks[t].astype(np.uint8), erode_k, iterations=1) > 0) & (~hand_union_masks[t]) & valid_depth_masks[t]
+            if np.count_nonzero(vis_obj) < 20:
+                vis_obj = obj_masks[t] & (~hand_union_masks[t]) & valid_depth_masks[t]
+            if np.count_nonzero(vis_obj) >= 25:
+                ys, xs = np.where(vis_obj)
+                if xs.size > 400:
+                    sub = np.linspace(0, xs.size - 1, 400, dtype=int)
+                    xs, ys = xs[sub], ys[sub]
+                pts_w, ok_c = backproject_pixels_to_world(
+                    np.stack([xs, ys], axis=-1).astype(np.float32),
+                    depth_maps[t],
+                    valid_depth_masks[t],
+                    intrinsics_px[t],
+                    T_world_from_cam[t],
+                )
+                if np.count_nonzero(ok_c) >= 15:
+                    med_surf = np.median(pts_w[ok_c], axis=0)
+                    # Surface top is roughly +0.45*hz higher than geometric body center
+                    med_surf[2] = max(asset.collision_half_extents[2], med_surf[2] - 0.45 * asset.collision_half_extents[2])
+                    pos_traj[t] = med_surf
+                    rot_traj[t] = rot_traj[t - 1]
+                    pose_valid[t] = True
+                    solved_t = True
 
-    # Interpolate occluded gaps smoothly with linear translation + quaternion SLERP
+        # Update or apply hand-grasp transport when object is hidden inside grasping fingers!
+        best_hand_dist = 999.0
+        nearest_side = None
+        for s_name in ("left", "right"):
+            pc = _pinch_center(s_name, t - 1)
+            if pc is not None:
+                d = float(np.linalg.norm(pc - pos_traj[t - 1]))
+                if d < best_hand_dist:
+                    best_hand_dist = d
+                    nearest_side = s_name
+
+        if solved_t:
+            if nearest_side is not None and best_hand_dist < 0.09:
+                pc_now = _pinch_center(nearest_side, t)
+                if pc_now is not None:
+                    grasp_side = nearest_side
+                    grasp_offset = pos_traj[t] - pc_now
+            elif best_hand_dist > 0.14:
+                grasp_side = None
+        else:
+            active_s = grasp_side or (nearest_side if best_hand_dist < 0.09 else None)
+            if active_s is not None:
+                pc_now = _pinch_center(active_s, t)
+                pc_prev = _pinch_center(active_s, t - 1)
+                if pc_now is not None:
+                    if grasp_side is None and pc_prev is not None:
+                        grasp_side = active_s
+                        grasp_offset = pos_traj[t - 1] - pc_prev
+                    pos_traj[t] = pc_now + grasp_offset
+                    rot_traj[t] = rot_traj[t - 1]
+                    pose_valid[t] = True
+
+    # Smoothly interpolate any remaining dropped frames via linear translation + SLERP
     valid_idx = np.where(pose_valid)[0]
     if valid_idx.size >= 2 and valid_idx.size < T:
         all_t = np.arange(T)
         for c in range(3):
             pos_traj[:, c] = np.interp(all_t, valid_idx, pos_traj[valid_idx, c])
-
         clamped_t = np.clip(all_t, valid_idx[0], valid_idx[-1])
         slerp = Slerp(valid_idx, Rotation.from_matrix(rot_traj[valid_idx]))
         rot_traj = slerp(clamped_t).as_matrix()
@@ -436,16 +515,6 @@ def process_video_stage4(
     W = int(s2_meta["width"])
     scfg = cfg.stage4_asset_track_opt
 
-    obj_pts_0 = s2_arrays["obj_pts_world_0"].astype(np.float64)
-    asset = build_tabletop_object_asset(
-        obj_points_world=obj_pts_0,
-        out_mesh_dir=mesh_out_dir,
-        min_collision_thickness_m=scfg.min_collision_thickness_m,
-        box_fill_ratio_thresh=scfg.box_fill_ratio_thresh,
-        cylinder_circularity_thresh=scfg.cylinder_circularity_thresh,
-        coacd_threshold=scfg.coacd_threshold,
-    )
-
     frames_rgb, _, _ = read_video_frames(
         vid_path, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
     )
@@ -457,6 +526,26 @@ def process_video_stage4(
     depth_maps = s2_arrays["depth_maps"].astype(np.float32)
     intrinsics_px = s2_arrays["intrinsics_px"].astype(np.float64)
     T_world_from_cam = s2_arrays["T_world_from_cam"].astype(np.float64)
+
+    obj_pts_0 = s2_arrays["obj_pts_world_0"].astype(np.float64)
+    obj_rgb_0 = extract_object_rgb_color(frames_rgb[0], obj_masks[0])
+    asset = build_tabletop_object_asset(
+        obj_points_world=obj_pts_0,
+        out_mesh_dir=mesh_out_dir,
+        min_collision_thickness_m=scfg.min_collision_thickness_m,
+        box_fill_ratio_thresh=scfg.box_fill_ratio_thresh,
+        cylinder_circularity_thresh=scfg.cylinder_circularity_thresh,
+        coacd_threshold=scfg.coacd_threshold,
+        rgb_color=obj_rgb_0,
+    )
+
+    l_joints_raw = s3_arrays["left_joints_world"].astype(np.float32)
+    l_verts_raw = s3_arrays["left_verts_world"].astype(np.float32)
+    l_valid = s3_arrays["left_valid"].astype(bool)
+
+    r_joints_raw = s3_arrays["right_joints_world"].astype(np.float32)
+    r_verts_raw = s3_arrays["right_verts_world"].astype(np.float32)
+    r_valid = s3_arrays["right_valid"].astype(bool)
 
     seed_uv_0 = sample_seed_pixels_in_mask(obj_masks[0], valid_depth[0], max_points=scfg.max_track_points)
     tracks_uv, vis_2d = track_points_2d_spatracker_or_flow(
@@ -479,17 +568,13 @@ def process_video_stage4(
         valid_depth_masks=valid_depth,
         intrinsics_px=intrinsics_px,
         T_world_from_cam=T_world_from_cam,
+        left_joints_world=l_joints_raw,
+        left_valid=l_valid,
+        right_joints_world=r_joints_raw,
+        right_valid=r_valid,
         ransac_thresh_m=scfg.kabsch_ransac_thresh_m,
         ransac_iters=scfg.kabsch_ransac_iters,
     )
-
-    l_joints_raw = s3_arrays["left_joints_world"].astype(np.float32)
-    l_verts_raw = s3_arrays["left_verts_world"].astype(np.float32)
-    l_valid = s3_arrays["left_valid"].astype(bool)
-
-    r_joints_raw = s3_arrays["right_joints_world"].astype(np.float32)
-    r_verts_raw = s3_arrays["right_verts_world"].astype(np.float32)
-    r_valid = s3_arrays["right_valid"].astype(bool)
 
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
         obj_pos_init=obj_pos_raw,

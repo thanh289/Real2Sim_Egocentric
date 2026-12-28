@@ -1,16 +1,15 @@
-"""Stage 5 (Notebook 4b + Local Viewer): Auto-Filter + MuJoCo MJCF (.xml) Export + Headless EGL Preview.
+"""Stage 5 (Notebook 4b + Local Viewer): Auto-Filter + MuJoCo MJCF (.xml) Export + Side-by-Side Preview.
 
 Features:
-1. Automated Sanity Gate (`evaluate_auto_filter`): drops ~15-20% failed reconstructions (e.g. black
-   glove edge cases where hands went undetected during object lift, or sudden 6DoF jumps > 15 cm).
-2. Generates a clean, physics-valid MuJoCo MJCF `scene.xml` + `trajectory.npz`:
-   - `z = 0` tabletop plane with realistic friction.
-   - Dynamic rigid `active_object` with `<freejoint/>`, separate visual geom (true measured thickness)
-     and collision geom(s) (`>= 8mm` thickness or CoACD convex hulls, `density=650 kg/m^3`).
-   - 21-joint MANO Left & Right hand mocap spheres (with collision enabled on fingertips & palm so
-     you can run either kinematic replay OR physical contact auditing inside MuJoCo).
-3. Headless offscreen video rendering (`MUJOCO_GL=egl` on Kaggle) AND interactive local 3D viewer
-   (`python -m real2sim_ego.stages.stage5_mujoco_export --view_scene outputs/mujoco/<video_name>`).
+1. Automated Sanity Gate (`evaluate_auto_filter`): separates clean clips (`accepted`) from noisy edge
+   cases (`_rejected/`, still saving previews in `_rejected/` so every clip can be visually audited).
+2. Physics-valid MuJoCo MJCF `scene.xml` + `trajectory.npz`:
+   - `z = 0` tabletop plane.
+   - `active_object` supporting `ellipsoid`, `box`, `cylinder`, and `extruded_mesh` (+ CoACD) with
+     true RGB color sampled from the video.
+   - Full articulated 5-finger MANO hand skeletons: 21 joint spheres + 23 dynamic bone capsules per hand!
+3. Side-by-Side `preview.mp4` (`[Original RGB + Tracked Object Contour | MuJoCo 3D Simulation]`)
+   encoded in browser-ready H.264, plus local interactive desktop 3D viewer (`--view_scene`).
 """
 
 from __future__ import annotations
@@ -21,23 +20,44 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+import cv2
 import numpy as np
 from tqdm import tqdm
 
 from real2sim_ego.config import PipelineConfig, load_config
 from real2sim_ego.io_schema import load_stage_npz
-from real2sim_ego.utils.video import write_mp4
+from real2sim_ego.stages.stage2_sam2_moge import unpack_bool_masks
+from real2sim_ego.utils.video import read_video_frames, write_mp4
 
 
+# 20 finger phalanges + 3 palm web bars = 23 bone capsules forming a crystal-clear 3D hand!
 MANO_BONE_PAIRS = [
-    (0, 1), (1, 2), (2, 3), (3, 4),        # Thumb
-    (0, 5), (5, 6), (6, 7), (7, 8),        # Index
-    (0, 9), (9, 10), (10, 11), (11, 12),   # Middle
-    (0, 13), (13, 14), (14, 15), (15, 16), # Ring
-    (0, 17), (17, 18), (18, 19), (19, 20), # Pinky
+    (0, 1), (1, 2), (2, 3), (3, 4),          # Thumb
+    (0, 5), (5, 6), (6, 7), (7, 8),          # Index
+    (0, 9), (9, 10), (10, 11), (11, 12),     # Middle
+    (0, 13), (13, 14), (14, 15), (15, 16),   # Ring
+    (0, 17), (17, 18), (18, 19), (19, 20),   # Pinky
+    (5, 9), (9, 13), (13, 17),               # Palm knuckle bridge
 ]
 FINGERTIP_SET = {4, 8, 12, 16, 20}
+
+
+def _quat_align_z_to_vec(vec: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Return `(quat_wxyz, half_length)` aligning a MuJoCo local-Z capsule along 3D vector `vec`."""
+    length = float(np.linalg.norm(vec))
+    if length < 1e-6:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64), 0.001
+    u = vec / length
+    uz = float(u[2])
+    if uz > 0.99995:
+        q = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    elif uz < -0.99995:
+        q = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        s = float(np.sqrt(2.0 * (1.0 + uz)))
+        q = np.array([0.5 * s, -u[1] / s, u[0] / s, 0.0], dtype=np.float64)
+    return q, max(0.0015, 0.5 * length)
 
 
 def evaluate_auto_filter(
@@ -45,7 +65,7 @@ def evaluate_auto_filter(
     s4_meta: Dict[str, Any],
     cfg: PipelineConfig,
 ) -> Tuple[bool, List[str]]:
-    """Return `(accepted, rejection_reasons)` enforcing data-pipeline hygiene."""
+    """Return `(accepted, rejection_reasons)` enforcing batch data-pipeline hygiene."""
     fcfg = cfg.stage5_mujoco
     reasons: List[str] = []
 
@@ -60,20 +80,21 @@ def evaluate_auto_filter(
     if int(s4_meta.get("frame0_obj_point_count", 0)) < 25:
         reasons.append("insufficient_frame0_object_points")
 
-    # 1. Check max frame-to-frame object jump
+    lv = s4_arrays["left_valid"].astype(bool)
+    rv = s4_arrays["right_valid"].astype(bool)
+    if not (np.any(lv) or np.any(rv)):
+        reasons.append("no_hands_detected_in_clip")
+
     if obj_pos.shape[0] >= 2:
         jumps = np.linalg.norm(np.diff(obj_pos, axis=0), axis=-1)
         max_jump = float(np.max(jumps))
         if max_jump > fcfg.max_frame_jump_m:
             reasons.append(f"excessive_frame_jump({max_jump:.3f}m>{fcfg.max_frame_jump_m:.3f}m)")
 
-    # 2. Check 'telekinetic floating lift' (object lifted > 2 cm above initial height without nearby hand)
-    lifted_frames = np.where((obj_pos[:, 2] - obj_pos[0, 2]) > 0.020)[0]
+    lifted_frames = np.where((obj_pos[:, 2] - obj_pos[0, 2]) > 0.025)[0]
     if lifted_frames.size > 0:
         lj = s4_arrays["left_joints_world"]
         rj = s4_arrays["right_joints_world"]
-        lv = s4_arrays["left_valid"].astype(bool)
-        rv = s4_arrays["right_valid"].astype(bool)
 
         min_dists: List[float] = []
         for t in lifted_frames:
@@ -108,10 +129,12 @@ def generate_mujoco_mjcf_xml(
     density: float = 650.0,
     timestep: float = 0.002,
 ) -> str:
-    """Build a standalone, human-readable MuJoCo MJCF XML string for the reconstructed tabletop clip."""
+    """Build a standalone, human-readable MuJoCo MJCF XML string with full 5-finger skeleton hands."""
     geom_kind = asset_meta["geom_kind"]
     vis_h = asset_meta["visual_half_extents"]
     col_h = asset_meta["collision_half_extents"]
+    rgba = asset_meta.get("rgba", [0.88, 0.52, 0.20, 1.0])
+    rgb_str = f"{rgba[0]:.3f} {rgba[1]:.3f} {rgba[2]:.3f}"
 
     mesh_assets_xml: List[str] = []
     obj_geoms_xml: List[str] = []
@@ -119,23 +142,31 @@ def generate_mujoco_mjcf_xml(
     if geom_kind == "box":
         obj_geoms_xml.append(
             f'      <geom name="obj_visual" type="box" size="{vis_h[0]:.4f} {vis_h[1]:.4f} {vis_h[2]:.4f}" '
-            f'rgba="0.92 0.52 0.18 1.0" contype="0" conaffinity="0" group="1"/>'
+            f'rgba="{rgb_str} 1.0" contype="0" conaffinity="0" group="1"/>'
         )
         obj_geoms_xml.append(
             f'      <geom name="obj_collision" type="box" size="{col_h[0]:.4f} {col_h[1]:.4f} {col_h[2]:.4f}" '
-            f'density="{density:.1f}" friction="0.9 0.005 0.0001" margin="0.001" rgba="0.92 0.52 0.18 0.25" group="3"/>'
+            f'density="{density:.1f}" friction="0.9 0.005 0.0001" margin="0.001" rgba="{rgb_str} 0.25" group="3"/>'
+        )
+    elif geom_kind == "ellipsoid":
+        obj_geoms_xml.append(
+            f'      <geom name="obj_visual" type="ellipsoid" size="{vis_h[0]:.4f} {vis_h[1]:.4f} {vis_h[2]:.4f}" '
+            f'rgba="{rgb_str} 1.0" contype="0" conaffinity="0" group="1"/>'
+        )
+        obj_geoms_xml.append(
+            f'      <geom name="obj_collision" type="ellipsoid" size="{col_h[0]:.4f} {col_h[1]:.4f} {col_h[2]:.4f}" '
+            f'density="{density:.1f}" friction="0.9 0.005 0.0001" margin="0.001" rgba="{rgb_str} 0.25" group="3"/>'
         )
     elif geom_kind == "cylinder":
         obj_geoms_xml.append(
             f'      <geom name="obj_visual" type="cylinder" size="{vis_h[0]:.4f} {vis_h[2]:.4f}" '
-            f'rgba="0.22 0.68 0.88 1.0" contype="0" conaffinity="0" group="1"/>'
+            f'rgba="{rgb_str} 1.0" contype="0" conaffinity="0" group="1"/>'
         )
         obj_geoms_xml.append(
             f'      <geom name="obj_collision" type="cylinder" size="{col_h[0]:.4f} {col_h[2]:.4f}" '
-            f'density="{density:.1f}" friction="0.9 0.005 0.0001" margin="0.001" rgba="0.22 0.68 0.88 0.25" group="3"/>'
+            f'density="{density:.1f}" friction="0.9 0.005 0.0001" margin="0.001" rgba="{rgb_str} 0.25" group="3"/>'
         )
     else:
-        # Copy exported OBJ files into scene/meshes/ so the scene folder is 100% portable
         scene_mesh_dir.mkdir(parents=True, exist_ok=True)
         vis_src = Path(asset_meta["visual_mesh_path"])
         vis_dst = scene_mesh_dir / vis_src.name
@@ -143,8 +174,8 @@ def generate_mujoco_mjcf_xml(
             shutil.copy2(vis_src, vis_dst)
         mesh_assets_xml.append(f'    <mesh name="obj_vis_mesh" file="meshes/{vis_dst.name}"/>')
         obj_geoms_xml.append(
-            '      <geom name="obj_visual" type="mesh" mesh="obj_vis_mesh" '
-            'rgba="0.92 0.52 0.18 1.0" contype="0" conaffinity="0" group="1"/>'
+            f'      <geom name="obj_visual" type="mesh" mesh="obj_vis_mesh" '
+            f'rgba="{rgb_str} 1.0" contype="0" conaffinity="0" group="1"/>'
         )
         for idx, col_p in enumerate(asset_meta.get("collision_mesh_paths", [])):
             c_src = Path(col_p)
@@ -156,27 +187,46 @@ def generate_mujoco_mjcf_xml(
             obj_geoms_xml.append(
                 f'      <geom name="obj_col_{idx:02d}" type="mesh" mesh="{m_name}" '
                 f'density="{density:.1f}" friction="0.9 0.005 0.0001" margin="0.001" '
-                f'rgba="0.92 0.52 0.18 0.25" group="3"/>'
+                f'rgba="{rgb_str} 0.25" group="3"/>'
             )
 
-    # 21 mocap joint bodies per hand (fingertips & wrist carry physical contact spheres)
+    # 21 joint spheres + 23 articulated bone capsules per hand!
     hand_bodies_xml: List[str] = []
-    for side, rgba in [("left", "0.25 0.78 0.45 0.95"), ("right", "0.28 0.55 0.95 0.95")]:
+    hand_styles = [
+        ("left", "0.95 0.74 0.58 1.0", "0.22 0.85 0.52 1.0"),   # Warm skin bones + emerald fingertips (Left)
+        ("right", "0.95 0.74 0.58 1.0", "0.30 0.65 1.00 1.0"),  # Warm skin bones + sky-blue fingertips (Right)
+    ]
+    for side, bone_rgba, tip_rgba in hand_styles:
         for j in range(21):
-            is_tip_or_palm = (j in FINGERTIP_SET) or (j in {0, 5, 9, 13, 17})
-            radius = 0.009 if (j in FINGERTIP_SET) else (0.013 if j == 0 else 0.007)
-            col_attrs = 'contype="1" conaffinity="1" friction="1.1 0.01 0.0005"' if is_tip_or_palm else 'contype="0" conaffinity="0"'
+            is_tip = j in FINGERTIP_SET
+            is_palm = j in {0, 5, 9, 13, 17}
+            radius = 0.0075 if is_tip else (0.0105 if j == 0 else 0.0065)
+            j_rgba = tip_rgba if (is_tip or j == 0) else bone_rgba
+            col_attrs = (
+                'contype="1" conaffinity="1" friction="1.1 0.01 0.0005"'
+                if (is_tip or is_palm)
+                else 'contype="0" conaffinity="0"'
+            )
             hand_bodies_xml.append(
-                f'    <body name="{side}_joint_{j:02d}" mocap="true" pos="0 0 1.5">\n'
-                f'      <geom type="sphere" size="{radius:.4f}" rgba="{rgba}" {col_attrs}/>\n'
+                f'    <body name="{side}_joint_{j:02d}" mocap="true" pos="0 0 2.5">\n'
+                f'      <geom name="{side}_jgeom_{j:02d}" type="sphere" size="{radius:.4f}" rgba="{j_rgba}" {col_attrs}/>\n'
+                f'    </body>'
+            )
+        for b_idx, (ja, jb) in enumerate(MANO_BONE_PAIRS):
+            b_rad = 0.0055 if ja == 0 else 0.0048
+            hand_bodies_xml.append(
+                f'    <body name="{side}_bone_{b_idx:02d}" mocap="true" pos="0 0 2.5">\n'
+                f'      <geom name="{side}_bgeom_{b_idx:02d}" type="capsule" size="{b_rad:.4f} 0.0180" '
+                f'rgba="{bone_rgba}" contype="0" conaffinity="0"/>\n'
                 f'    </body>'
             )
 
     p0 = f"{init_obj_pos[0]:.4f} {init_obj_pos[1]:.4f} {init_obj_pos[2]:.4f}"
     q0 = f"{init_obj_quat_wxyz[0]:.5f} {init_obj_quat_wxyz[1]:.5f} {init_obj_quat_wxyz[2]:.5f} {init_obj_quat_wxyz[3]:.5f}"
     cx, cy = float(init_obj_pos[0]), float(init_obj_pos[1])
-    cam_pos = f"{cx:.4f} {cy - 0.48:.4f} 0.5600"
-    light_pos = f"{cx:.4f} {cy - 0.20:.4f} 1.4000"
+    # Position overview camera matching egocentric desk perspective looking down at the workspace
+    cam_pos = f"{cx:.4f} {cy - 0.52:.4f} 0.5200"
+    light_pos = f"{cx:.4f} {cy - 0.25:.4f} 1.3500"
     mesh_block = "\n".join(mesh_assets_xml)
     obj_geom_block = "\n".join(obj_geoms_xml)
     hands_block = "\n".join(hand_bodies_xml)
@@ -186,23 +236,23 @@ def generate_mujoco_mjcf_xml(
   <option timestep="{timestep:.4f}" gravity="0 0 -9.81" integrator="implicitfast" cone="elliptic"/>
 
   <visual>
-    <headlight diffuse="0.6 0.6 0.6" ambient="0.35 0.35 0.35" specular="0.1 0.1 0.1"/>
-    <rgba haze="0.15 0.22 0.30 1"/>
+    <headlight diffuse="0.65 0.65 0.65" ambient="0.38 0.38 0.38" specular="0.15 0.15 0.15"/>
+    <rgba haze="0.14 0.18 0.24 1"/>
   </visual>
 
   <asset>
     <texture name="grid_tex" type="2d" builtin="checker" width="512" height="512"
-             rgb1="0.16 0.24 0.34" rgb2="0.22 0.31 0.43"/>
-    <material name="table_mat" texture="grid_tex" texrepeat="6 6" texuniform="true" reflectance="0.08"/>
+             rgb1="0.72 0.56 0.38" rgb2="0.64 0.49 0.33"/>
+    <material name="table_mat" texture="grid_tex" texrepeat="8 8" texuniform="true" reflectance="0.06"/>
 {mesh_block}
   </asset>
 
   <worldbody>
-    <light pos="{light_pos}" dir="0 0.15 -1" directional="true" castshadow="true"/>
-    <camera name="ego_overview" pos="{cam_pos}" xyaxes="1 0 0 0 0.72 0.69" fovy="52"/>
+    <light pos="{light_pos}" dir="0 0.25 -1" directional="true" castshadow="true"/>
+    <camera name="ego_overview" pos="{cam_pos}" xyaxes="1 0 0 0 0.68 0.73" fovy="54"/>
     <camera name="top_down" pos="{cx:.4f} {cy:.4f} 0.7500" xyaxes="1 0 0 0 1 0" fovy="50"/>
 
-    <!-- z = 0 RANSAC-aligned tabletop plane -->
+    <!-- z = 0 RANSAC-aligned tabletop plane (warm wooden grid) -->
     <geom name="tabletop" type="plane" size="1.2 1.2 0.02" pos="0 0 0"
           material="table_mat" friction="0.8 0.005 0.0001" contype="1" conaffinity="1"/>
 
@@ -212,7 +262,7 @@ def generate_mujoco_mjcf_xml(
 {obj_geom_block}
     </body>
 
-    <!-- 21-joint MANO Left & Right hand mocap bodies -->
+    <!-- Articulated 21-joint + 23-bone MANO Left & Right hands -->
 {hands_block}
   </worldbody>
 </mujoco>
@@ -226,7 +276,7 @@ def set_mujoco_frame_state(
     frame_idx: int,
     kinematic_object: bool = True,
 ) -> None:
-    """Apply frame `frame_idx` hand mocap positions (and object qpos if `kinematic_object=True`)."""
+    """Apply frame `frame_idx` hand joint + bone mocap poses (and object qpos if `kinematic_object=True`)."""
     import mujoco
 
     if kinematic_object:
@@ -236,16 +286,64 @@ def set_mujoco_frame_state(
         data.qpos[3:7] = q
         data.qvel[:] = 0.0
 
+    sky_park = np.array([0.0, 0.0, 2.5], dtype=np.float64)
     for side in ("left", "right"):
         valid = bool(s4_arrays[f"{side}_valid"][frame_idx])
-        joints = s4_arrays[f"{side}_joints_world"][frame_idx]
+        joints = s4_arrays[f"{side}_joints_world"][frame_idx].astype(np.float64)
+
         for j in range(21):
             body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{side}_joint_{j:02d}")
             mocap_id = model.body_mocapid[body_id]
             if mocap_id >= 0:
-                data.mocap_pos[mocap_id] = joints[j] if valid else np.array([0.0, 0.0, 2.5])
+                data.mocap_pos[mocap_id] = joints[j] if valid else sky_park
+
+        for b_idx, (ja, jb) in enumerate(MANO_BONE_PAIRS):
+            body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{side}_bone_{b_idx:02d}")
+            geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_bgeom_{b_idx:02d}")
+            mocap_id = model.body_mocapid[body_id]
+            if mocap_id < 0:
+                continue
+            if not valid:
+                data.mocap_pos[mocap_id] = sky_park
+                continue
+            pa, pb = joints[ja], joints[jb]
+            quat, half_len = _quat_align_z_to_vec(pb - pa)
+            data.mocap_pos[mocap_id] = 0.5 * (pa + pb)
+            data.mocap_quat[mocap_id] = quat
+            if geom_id >= 0:
+                model.geom_size[geom_id, 1] = half_len
 
     mujoco.mj_forward(model, data)
+
+
+def _draw_mask_contours(
+    rgb: np.ndarray,
+    obj_mask: Optional[np.ndarray],
+    left_mask: Optional[np.ndarray],
+    right_mask: Optional[np.ndarray],
+    frame_idx: int,
+) -> np.ndarray:
+    """Draw clean debug contours on original RGB frame for side-by-side comparison with MuJoCo."""
+    canvas = rgb.copy()
+    if obj_mask is not None and np.any(obj_mask):
+        cnts, _ = cv2.findContours(obj_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(canvas, cnts, -1, (50, 255, 80), 3)
+    if left_mask is not None and np.any(left_mask):
+        cnts, _ = cv2.findContours(left_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(canvas, cnts, -1, (60, 220, 140), 2)
+    if right_mask is not None and np.any(right_mask):
+        cnts, _ = cv2.findContours(right_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(canvas, cnts, -1, (80, 165, 255), 2)
+    cv2.putText(
+        canvas,
+        f"Input RGB + Masks (f={frame_idx})",
+        (12, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2,
+    )
+    return canvas
 
 
 def render_headless_preview_mp4(
@@ -255,8 +353,12 @@ def render_headless_preview_mp4(
     out_mp4_path: Path,
     width: int = 640,
     height: int = 480,
+    orig_frames_rgb: Optional[np.ndarray] = None,
+    obj_masks: Optional[np.ndarray] = None,
+    left_masks: Optional[np.ndarray] = None,
+    right_masks: Optional[np.ndarray] = None,
 ) -> bool:
-    """Render an offscreen preview MP4 using MuJoCo (`MUJOCO_GL=egl` on Kaggle Linux, default GL on Windows)."""
+    """Render an offscreen H.264 preview MP4 (side-by-side `[Input | MuJoCo]` when `orig_frames_rgb` given)."""
     if os.name != "nt" and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
     try:
@@ -264,6 +366,13 @@ def render_headless_preview_mp4(
 
         model = mujoco.MjModel.from_xml_path(str(xml_path))
         data = mujoco.MjData(model)
+
+        # Dynamically center overview camera over trajectory midpoint so whole motion stays framed!
+        traj_mid_xy = np.median(s4_arrays["obj_pos_world"][:, :2], axis=0)
+        cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "ego_overview")
+        if cam_id >= 0:
+            model.cam_pos[cam_id] = np.array([traj_mid_xy[0], traj_mid_xy[1] - 0.54, 0.52])
+
         renderer = mujoco.Renderer(model, height=height, width=width)
 
         T = s4_arrays["obj_pos_world"].shape[0]
@@ -271,7 +380,26 @@ def render_headless_preview_mp4(
         for t in range(T):
             set_mujoco_frame_state(model, data, s4_arrays, frame_idx=t, kinematic_object=True)
             renderer.update_scene(data, camera="ego_overview")
-            frames.append(renderer.render().copy())
+            sim_rgb = renderer.render().copy()
+            cv2.putText(
+                sim_rgb,
+                "MuJoCo 3D Reconstruction",
+                (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+            )
+
+            if orig_frames_rgb is not None and t < orig_frames_rgb.shape[0]:
+                om = obj_masks[t] if obj_masks is not None and t < obj_masks.shape[0] else None
+                lm = left_masks[t] if left_masks is not None and t < left_masks.shape[0] else None
+                rm = right_masks[t] if right_masks is not None and t < right_masks.shape[0] else None
+                left_panel = _draw_mask_contours(orig_frames_rgb[t], om, lm, rm, frame_idx=t)
+                left_panel = cv2.resize(left_panel, (width, height), interpolation=cv2.INTER_AREA)
+                frames.append(np.hstack([left_panel, sim_rgb]))
+            else:
+                frames.append(sim_rgb)
         renderer.close()
         write_mp4(out_mp4_path, frames, fps=fps)
         return True
@@ -320,7 +448,13 @@ def launch_interactive_viewer(scene_dir: Path, dynamic_physics: bool = False) ->
                 time.sleep(sleep_s)
 
 
-def export_batch_stage5(stage4_dir: Path, out_dir: Path, cfg: PipelineConfig) -> Dict[str, Any]:
+def export_batch_stage5(
+    stage4_dir: Path,
+    out_dir: Path,
+    cfg: PipelineConfig,
+    video_dir: Optional[Path] = None,
+    stage2_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
     s4_files = sorted(stage4_dir.glob("*.npz"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -330,12 +464,14 @@ def export_batch_stage5(stage4_dir: Path, out_dir: Path, cfg: PipelineConfig) ->
         vid_name = str(meta.get("video_name", s4_npz.stem))
 
         accepted, reasons = evaluate_auto_filter(arrays, meta, cfg)
-        if not accepted:
+        if accepted:
+            scene_dir = out_dir / vid_name
+            report["accepted"].append(vid_name)
+        else:
+            # Still export rejected clips under `_rejected/` so we can visually inspect failure modes!
+            scene_dir = out_dir / "_rejected" / vid_name
             report["rejected"][vid_name] = reasons
-            tqdm.write(f"[Stage 5] REJECTED {vid_name}: {', '.join(reasons)}")
-            continue
 
-        scene_dir = out_dir / vid_name
         scene_dir.mkdir(parents=True, exist_ok=True)
 
         xml_str = generate_mujoco_mjcf_xml(
@@ -349,10 +485,26 @@ def export_batch_stage5(stage4_dir: Path, out_dir: Path, cfg: PipelineConfig) ->
         )
         xml_path = scene_dir / "scene.xml"
         xml_path.write_text(xml_str, encoding="utf-8")
-
         shutil.copy2(s4_npz, scene_dir / "trajectory.npz")
 
         if cfg.stage5_mujoco.render_preview_mp4:
+            orig_frames = None
+            om, lm, rm = None, None, None
+            if video_dir is not None:
+                vid_candidates = list(video_dir.rglob(f"{vid_name}.*"))
+                if vid_candidates:
+                    orig_frames, _, _ = read_video_frames(
+                        vid_candidates[0],
+                        target_fps=cfg.video.target_fps,
+                        max_long_side=cfg.video.max_long_side,
+                    )
+            if stage2_dir is not None and (stage2_dir / f"{vid_name}.npz").exists():
+                s2_arr, s2_m = load_stage_npz(stage2_dir / f"{vid_name}.npz")
+                w_m = int(s2_m["width"])
+                om = unpack_bool_masks(s2_arr["obj_masks_packed"], width=w_m)
+                lm = unpack_bool_masks(s2_arr["left_masks_packed"], width=w_m)
+                rm = unpack_bool_masks(s2_arr["right_masks_packed"], width=w_m)
+
             render_headless_preview_mp4(
                 xml_path=xml_path,
                 s4_arrays=arrays,
@@ -360,10 +512,16 @@ def export_batch_stage5(stage4_dir: Path, out_dir: Path, cfg: PipelineConfig) ->
                 out_mp4_path=scene_dir / "preview.mp4",
                 width=cfg.stage5_mujoco.preview_width,
                 height=cfg.stage5_mujoco.preview_height,
+                orig_frames_rgb=orig_frames,
+                obj_masks=om,
+                left_masks=lm,
+                right_masks=rm,
             )
 
-        report["accepted"].append(vid_name)
-        tqdm.write(f"[Stage 5] ACCEPTED {vid_name} -> {xml_path}")
+        if accepted:
+            tqdm.write(f"[Stage 5] ACCEPTED {vid_name} (kind={meta['asset']['geom_kind']}) -> {xml_path}")
+        else:
+            tqdm.write(f"[Stage 5] REJECTED {vid_name}: {', '.join(reasons)} (audit preview in _rejected/)")
 
     report_path = out_dir / "batch_filter_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -374,6 +532,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 5: MuJoCo MJCF Export, Auto-Filter & Interactive Viewer")
     parser.add_argument("--stage4_dir", type=str, default=None, help="Folder of stage4 .npz outputs")
     parser.add_argument("--out_dir", type=str, default=None, help="Output folder for MuJoCo scenes")
+    parser.add_argument("--video_dir", type=str, default=None, help="Optional raw video folder for side-by-side preview")
+    parser.add_argument("--stage2_dir", type=str, default=None, help="Optional stage2 folder for mask contour overlay")
     parser.add_argument("--view_scene", type=str, default=None, help="Path to an exported scene folder to view interactively")
     parser.add_argument("--dynamic_physics", action="store_true", help="Enable full dynamic MuJoCo stepping in viewer")
     parser.add_argument("--config", type=str, default=None)
@@ -387,7 +547,13 @@ def main() -> None:
     if not args.stage4_dir or not args.out_dir:
         parser.error("Provide either `--view_scene <scene_dir>` OR both `--stage4_dir` and `--out_dir`.")
 
-    report = export_batch_stage5(Path(args.stage4_dir), Path(args.out_dir), cfg)
+    report = export_batch_stage5(
+        Path(args.stage4_dir),
+        Path(args.out_dir),
+        cfg,
+        video_dir=Path(args.video_dir) if args.video_dir else None,
+        stage2_dir=Path(args.stage2_dir) if args.stage2_dir else None,
+    )
     print(
         f"[Stage 5 Summary] Accepted: {len(report['accepted'])} | Rejected: {len(report['rejected'])}"
     )

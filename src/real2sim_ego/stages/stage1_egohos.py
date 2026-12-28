@@ -35,12 +35,12 @@ def mask_to_xyxy(mask: np.ndarray) -> np.ndarray:
 def isolate_touched_component(
     obj_mask: np.ndarray,
     hand_union_mask: np.ndarray,
+    motion_mag: Optional[np.ndarray] = None,
     min_area_px: int = 120,
 ) -> Tuple[np.ndarray, float]:
-    """Keep only the active-object connected component closest to / touching the hand mask.
-
-    Solves the 'grid of 30 identical parts' issue where semantic segmentation can highlight
-    adjacent untouched parts slightly.
+    """Keep only the active-object connected component touching the hand mask, strongly
+    prioritizing components that actually MOVE (preventing selection of a large stationary
+    object briefly brushed at t=0, such as the purple cabbage next to the picked green pepper).
     """
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
         (obj_mask > 0).astype(np.uint8), connectivity=8
@@ -48,7 +48,6 @@ def isolate_touched_component(
     if num_labels <= 1:
         return np.zeros_like(obj_mask, dtype=np.uint8), 0.0
 
-    # Dilate hand mask slightly (7px) to measure boundary contact overlap
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     hand_dilated = cv2.dilate((hand_union_mask > 0).astype(np.uint8), kernel, iterations=1)
 
@@ -58,12 +57,24 @@ def isolate_touched_component(
         area = int(stats[cc_id, cv2.CC_STAT_AREA])
         if area < min_area_px:
             continue
-        comp = (labels == cc_id).astype(np.uint8)
-        contact_overlap = int(np.count_nonzero(comp & hand_dilated))
+        comp = labels == cc_id
+        comp_u8 = comp.astype(np.uint8)
+        contact_overlap = int(np.count_nonzero(comp_u8 & hand_dilated))
         if contact_overlap == 0:
             continue
-        # Score favors strong contact boundary plus compact visible object area
-        score = float(contact_overlap) * 10.0 + min(float(area), 25000.0) * 0.05
+
+        # Measure actual pixel motion inside this object candidate (excluding hand pixels)
+        motion_bonus = 1.0
+        if motion_mag is not None:
+            obj_only = comp & (hand_union_mask == 0)
+            if np.count_nonzero(obj_only) >= 20:
+                p75_flow = float(np.percentile(motion_mag[obj_only], 75))
+                # Moving object (~2-20 px displacement across stride) gets up to 8x priority over static clutter!
+                motion_bonus = 1.0 + min(p75_flow, 15.0) * 0.6
+
+        # Cap area contribution at 4000 px so huge static objects don't outscore smaller manipulated objects
+        base_score = float(contact_overlap) * 8.0 + min(float(area), 4000.0) * 0.05
+        score = base_score * motion_bonus
         if score > best_score:
             best_score = score
             best_cc = cc_id
@@ -198,7 +209,10 @@ def process_video_stage1(
     best_right_t = -1
     best_right_mask = np.zeros((H, W), dtype=np.uint8)
 
-    for t in range(0, T, max(1, sample_stride)):
+    stride = max(1, sample_stride)
+    grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in frames_rgb]
+
+    for t in range(0, T, stride):
         l_mask, r_mask, o_mask = adapter.predict_frame(frames_rgb[t])
 
         l_area = int(np.count_nonzero(l_mask))
@@ -212,9 +226,22 @@ def process_video_stage1(
             best_right_t = t
             best_right_mask = r_mask
 
+        # Compute local dense optical-flow magnitude across [t-stride, t+stride] to detect which object is moving!
+        t_prev = max(0, t - stride)
+        t_next = min(T - 1, t + stride)
+        motion_mag = None
+        if t_next > t_prev:
+            flow = cv2.calcOpticalFlowFarneback(
+                grays[t_prev], grays[t_next], None, 0.5, 2, 15, 2, 5, 1.1, 0
+            )
+            motion_mag = np.linalg.norm(flow, axis=-1)
+
         touched_obj, score = isolate_touched_component(
-            o_mask, (l_mask | r_mask), min_area_px=min_obj_area_px
+            o_mask, (l_mask | r_mask), motion_mag=motion_mag, min_area_px=min_obj_area_px
         )
+        # Slightly downweight t==0/1 border frames where a previous action may just be releasing an object
+        if t < stride:
+            score *= 0.45
         if score > 0:
             contact_flags[t] = 1
             # Fill neighboring unsampled stride frames with tentative contact flag

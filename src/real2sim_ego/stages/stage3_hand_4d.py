@@ -107,6 +107,7 @@ def align_cam_hand_to_moge_table(
 
 _HAWOR_CAPTURED_FRAMES: list = []
 _HAWOR_CAPTURED_FACES: list = []
+_HAWOR_LAST_CAM_RT: list = [None, None]
 _HAWOR_IMG_HW: list = [720, 960]
 
 
@@ -116,12 +117,14 @@ def run_hawor_camera_space(
     focal_px: float,
     hawor_repo_dir: Path,
     tmp_video_path: Path,
+    K_px_0: Optional[np.ndarray] = None,
+    left_masks_2d: Optional[np.ndarray] = None,
+    right_masks_2d: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """Run `ThunderVVV/HaWoR` camera-space 4D hand motion directly WITHOUT `pytorch3d` or `DROID-SLAM`.
 
-    HaWoR's `hawor_video.py` only imports `lib.vis.renderer.Renderer` (which requires `pytorch3d`)
-    for optional RGB overlay rendering. Stubbing `lib.vis.renderer` and calling `detect_track_video`
-    + `hawor_motion_estimation` directly skips both `pytorch3d` AND `hawor_slam` cleanly.
+    Captures exact per-frame 3D MANO meshes + camera transform `(cam_R, cam_T)` + exact frame index
+    `frame_ck[img_i]` directly from `hawor_motion_estimation`.
     """
     import os
     import shutil
@@ -137,6 +140,7 @@ def run_hawor_camera_space(
     # Reset module-level capture buffers before each video (since hawor_video caches its Renderer import!)
     _HAWOR_CAPTURED_FRAMES.clear()
     _HAWOR_CAPTURED_FACES.clear()
+    _HAWOR_LAST_CAM_RT[0], _HAWOR_LAST_CAM_RT[1] = None, None
     _HAWOR_IMG_HW[0], _HAWOR_IMG_HW[1] = int(frames_rgb.shape[1]), int(frames_rgb.shape[2])
 
     # Stub `lib.vis.renderer` ONCE so PyTorch3D is never required during headless geometry extraction
@@ -148,17 +152,42 @@ def run_hawor_camera_space(
                 self.W = int(args[0]) if len(args) >= 2 and isinstance(args[0], (int, np.integer)) else int(kwargs.get("width", _HAWOR_IMG_HW[1]))
                 self.H = int(args[1]) if len(args) >= 2 and isinstance(args[1], (int, np.integer)) else int(kwargs.get("height", _HAWOR_IMG_HW[0]))
 
-            def create_camera_from_cv(self, *args, **kwargs):
+            def create_camera_from_cv(self, cam_R=None, cam_T=None, *args, **kwargs):
+                r_np = cam_R.detach().cpu().numpy() if hasattr(cam_R, "detach") else (np.asarray(cam_R) if cam_R is not None else None)
+                t_np = cam_T.detach().cpu().numpy() if hasattr(cam_T, "detach") else (np.asarray(cam_T) if cam_T is not None else None)
+                _HAWOR_LAST_CAM_RT[0] = r_np
+                _HAWOR_LAST_CAM_RT[1] = t_np
                 return None, None
 
             def render_multiple(self, verts, faces, verts_color, *args, **kwargs):
-                v_np = verts[0].detach().cpu().numpy() if hasattr(verts, "detach") else np.asarray(verts[0])
-                c_np = verts_color[0].detach().cpu().numpy() if hasattr(verts_color, "detach") else np.asarray(verts_color[0])
-                _HAWOR_CAPTURED_FRAMES.append((v_np.astype(np.float32), c_np.astype(np.float32)))
+                v_np = verts.detach().cpu().numpy() if hasattr(verts, "detach") else np.asarray(verts)
+                c_np = verts_color.detach().cpu().numpy() if hasattr(verts_color, "detach") else np.asarray(verts_color)
+                # Normalize ANY tensor layout `(1, N, 778, 3)`, `(N, 778, 3)`, or `(1, N*778, 3)` -> `(N, 778, 3)`!
+                v_hands = v_np.reshape(-1, 778, 3).astype(np.float32)
+                c_hands = c_np.reshape(-1, 778, 3).astype(np.float32)
+
+                # Apply (cam_R, cam_T) if HaWoR passed non-zero camera extrinsics to create_camera_from_cv
+                r_np, t_np = _HAWOR_LAST_CAM_RT[0], _HAWOR_LAST_CAM_RT[1]
+                if r_np is not None and t_np is not None:
+                    r_mat = r_np.reshape(-1, 3, 3)[0].astype(np.float32)
+                    t_vec = t_np.reshape(-1, 3)[0].astype(np.float32)
+                    v_hands = np.einsum("hij,kj->hik", v_hands, r_mat) + t_vec[None, None, :]
+
+                # Read exact video frame index `frame_ck[img_i]` from caller `hawor_motion_estimation` locals
+                exact_f_idx = len(_HAWOR_CAPTURED_FRAMES)
+                caller = inspect.currentframe()
+                if caller is not None and caller.f_back is not None:
+                    f_loc = caller.f_back.f_locals
+                    if "frame_ck" in f_loc and "img_i" in f_loc:
+                        try:
+                            exact_f_idx = int(f_loc["frame_ck"][f_loc["img_i"]])
+                        except Exception:
+                            pass
+
+                _HAWOR_CAPTURED_FRAMES.append((exact_f_idx, v_hands, c_hands))
                 if not _HAWOR_CAPTURED_FACES:
-                    f_np = faces[0].detach().cpu().numpy() if hasattr(faces, "detach") else np.asarray(faces)
-                    if f_np.ndim == 3:
-                        f_np = f_np[0]
+                    f_np = faces.detach().cpu().numpy() if hasattr(faces, "detach") else np.asarray(faces)
+                    f_np = f_np.reshape(-1, 3)
                     _HAWOR_CAPTURED_FACES.append(f_np.astype(np.int32))
                 return (
                     np.zeros((self.H, self.W, 3), dtype=np.uint8),
@@ -214,6 +243,19 @@ def run_hawor_camera_space(
         seq_folder_path = Path(seq_folder)
         frame_chunks_all, _ = hawor_motion_estimation(hawor_args, start_idx, end_idx, seq_folder)
         hawor_n_frames = max(1, int(end_idx) - int(start_idx))
+        # Primary extraction: exact 3D MANO meshes captured directly at `frame_ck[img_i]` from HaWoR!
+        if _HAWOR_CAPTURED_FRAMES:
+            return _extract_from_captured_render(
+                captured_frames=list(_HAWOR_CAPTURED_FRAMES),
+                captured_faces=_HAWOR_CAPTURED_FACES[0] if _HAWOR_CAPTURED_FACES else np.zeros((0, 3), dtype=np.int32),
+                hawor_repo_dir=hawor_repo_dir,
+                src_num_frames=hawor_n_frames,
+                target_T=frames_rgb.shape[0],
+                K_px_0=K_px_0,
+                left_masks_2d=left_masks_2d,
+                right_masks_2d=right_masks_2d,
+            )
+
         parsed = _standardize_hand_dict(
             frame_chunks_all,
             num_frames=frames_rgb.shape[0],
@@ -222,15 +264,6 @@ def run_hawor_camera_space(
         )
         if np.any(parsed["left_valid"]) or np.any(parsed["right_valid"]):
             return parsed
-
-        # Fallback: extract exact 3D MANO meshes captured directly from HaWoR's render_multiple hook!
-        if _HAWOR_CAPTURED_FRAMES:
-            return _extract_from_captured_render(
-                captured_frames=list(_HAWOR_CAPTURED_FRAMES),
-                captured_faces=_HAWOR_CAPTURED_FACES[0] if _HAWOR_CAPTURED_FACES else np.zeros((0, 3), dtype=np.int32),
-                hawor_repo_dir=hawor_repo_dir,
-                target_T=frames_rgb.shape[0],
-            )
         return _parse_hawor_output_cache(seq_folder_path, tmp_video_path.stem, num_frames=frames_rgb.shape[0])
     finally:
         torch.load = orig_torch_load  # type: ignore[assignment]
@@ -306,38 +339,72 @@ def _mano_verts_to_21_joints(verts: np.ndarray, mano_pkl_path: Path) -> np.ndarr
 
 
 def _extract_from_captured_render(
-    captured_frames: list[tuple[np.ndarray, np.ndarray]],
+    captured_frames: list[tuple[int, np.ndarray, np.ndarray]],
     captured_faces: np.ndarray,
     hawor_repo_dir: Path,
+    src_num_frames: int,
     target_T: int,
+    K_px_0: Optional[np.ndarray] = None,
+    left_masks_2d: Optional[np.ndarray] = None,
+    right_masks_2d: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """Extract left/right `(T, 778, 3)` camera-space MANO meshes captured from HaWoR's render_multiple."""
-    src_T = len(captured_frames)
+    max_f = max((f_idx for f_idx, _, _ in captured_frames), default=0)
+    src_T = max(int(src_num_frames), max_f + 1, 1)
+
     l_verts_src = np.zeros((src_T, 778, 3), dtype=np.float32)
     r_verts_src = np.zeros((src_T, 778, 3), dtype=np.float32)
     l_valid_src = np.zeros(src_T, dtype=bool)
     r_valid_src = np.zeros(src_T, dtype=bool)
 
-    for t, (v_all, c_all) in enumerate(captured_frames):
-        n_hands = v_all.shape[0] // 778
-        for h in range(n_hands):
-            v_h = v_all[h * 778 : (h + 1) * 778]
-            c_h = c_all[h * 778 : (h + 1) * 778].mean(axis=0)
-            # In HaWoR cam vis: blue-ish tint (B > R) vs warm/pink-ish tint (R >= B) distinguishes left/right;
-            # if only 1 hand is present across the clip, X-coordinate sign also aligns consistently.
-            is_right = bool(c_h[0] >= c_h[2]) if abs(float(c_h[0] - c_h[2])) > 0.05 else (float(v_h[:, 0].mean()) >= 0.0)
-            if is_right and not r_valid_src[t]:
-                r_verts_src[t] = v_h
-                r_valid_src[t] = True
-            elif not is_right and not l_valid_src[t]:
-                l_verts_src[t] = v_h
-                l_valid_src[t] = True
-            elif not r_valid_src[t]:
-                r_verts_src[t] = v_h
-                r_valid_src[t] = True
-            elif not l_valid_src[t]:
-                l_verts_src[t] = v_h
-                l_valid_src[t] = True
+    fx = float(K_px_0[0, 0]) if K_px_0 is not None else 700.0
+    fy = float(K_px_0[1, 1]) if K_px_0 is not None else 700.0
+    cx = float(K_px_0[0, 2]) if K_px_0 is not None else 480.0
+    cy = float(K_px_0[1, 2]) if K_px_0 is not None else 360.0
+
+    for src_f, v_hands, c_hands in captured_frames:
+        if src_f < 0 or src_f >= src_T:
+            continue
+        # Map 30-FPS HaWoR frame index to corresponding Stage-2 mask frame index
+        tgt_f = int(np.clip(round(src_f * (target_T - 1) / max(src_T - 1, 1)), 0, target_T - 1))
+
+        for h in range(v_hands.shape[0]):
+            v_h = v_hands[h]  # (778, 3) guaranteed!
+            c_h = c_hands[h].mean(axis=0)
+            if np.linalg.norm(v_h.mean(axis=0)) < 1e-5:
+                continue
+
+            # Determine left vs right by 2D projection overlap with Stage-2 SAM2/EgoHOS left/right hand masks!
+            is_right: Optional[bool] = None
+            if left_masks_2d is not None and right_masks_2d is not None:
+                H_m, W_m = left_masks_2d.shape[1:]
+                zs = np.maximum(v_h[:, 2], 0.05)
+                us = np.clip(np.rint(fx * v_h[:, 0] / zs + cx).astype(int), 0, W_m - 1)
+                vs = np.clip(np.rint(fy * v_h[:, 1] / zs + cy).astype(int), 0, H_m - 1)
+                l_hits = int(np.count_nonzero(left_masks_2d[tgt_f, vs, us]))
+                r_hits = int(np.count_nonzero(right_masks_2d[tgt_f, vs, us]))
+                if l_hits > 25 or r_hits > 25:
+                    is_right = r_hits >= l_hits
+
+            if is_right is None:
+                # Fallback: HaWoR vertex color tint or egocentric X-side heuristic
+                if abs(float(c_h[0] - c_h[2])) > 0.04:
+                    is_right = bool(c_h[0] < c_h[2])
+                else:
+                    is_right = bool(float(v_h[:, 0].mean()) >= 0.0)
+
+            if is_right and not r_valid_src[src_f]:
+                r_verts_src[src_f] = v_h
+                r_valid_src[src_f] = True
+            elif (not is_right) and not l_valid_src[src_f]:
+                l_verts_src[src_f] = v_h
+                l_valid_src[src_f] = True
+            elif not r_valid_src[src_f]:
+                r_verts_src[src_f] = v_h
+                r_valid_src[src_f] = True
+            elif not l_valid_src[src_f]:
+                l_verts_src[src_f] = v_h
+                l_valid_src[src_f] = True
 
     l_verts = _resample_time(l_verts_src, target_T)
     r_verts = _resample_time(r_verts_src, target_T)
@@ -549,7 +616,14 @@ def main() -> None:
             tmp_mp4 = out_root / f"_tmp_{vid.stem}.mp4"
             try:
                 hand_cam = run_hawor_camera_space(
-                    frames_rgb, fps=eff_fps, focal_px=focal_px, hawor_repo_dir=hawor_dir, tmp_video_path=tmp_mp4
+                    frames_rgb,
+                    fps=eff_fps,
+                    focal_px=focal_px,
+                    hawor_repo_dir=hawor_dir,
+                    tmp_video_path=tmp_mp4,
+                    K_px_0=s2_arrays["intrinsics_px"][0],
+                    left_masks_2d=left_masks,
+                    right_masks_2d=right_masks,
                 )
             finally:
                 tmp_mp4.unlink(missing_ok=True)
