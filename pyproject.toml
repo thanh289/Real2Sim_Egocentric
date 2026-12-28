@@ -7,7 +7,7 @@ name = "real2sim-ego"
 version = "0.1.0"
 description = "Minimal-agent, batch-scalable Egocentric RGB Human Video to MuJoCo Real2Sim pipeline"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.8"
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
