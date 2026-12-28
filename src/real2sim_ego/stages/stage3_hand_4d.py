@@ -119,8 +119,10 @@ def run_hawor_camera_space(
     + `hawor_motion_estimation` directly skips both `pytorch3d` AND `hawor_slam` cleanly.
     """
     import os
+    import shutil
     import types
     from argparse import Namespace
+    import torch
 
     write_mp4(tmp_video_path, list(frames_rgb), fps=fps)
     hawor_repo_dir = hawor_repo_dir.resolve()
@@ -138,7 +140,19 @@ def run_hawor_camera_space(
         stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
         sys.modules["lib.vis.renderer"] = stub_mod
 
+    # PyTorch 2.6+ defaults `weights_only=True` (and Lightning passes `weights_only=None`),
+    # which rejects OmegaConf DictConfig objects inside HaWoR's official `.ckpt` files.
+    orig_torch_load = torch.load
+
+    def _trusted_torch_load(*args, **kwargs):
+        if kwargs.get("weights_only") is None or kwargs.get("weights_only") is True:
+            kwargs["weights_only"] = False
+        return orig_torch_load(*args, **kwargs)
+
+    torch.load = _trusted_torch_load  # type: ignore[assignment]
+
     orig_cwd = os.getcwd()
+    seq_folder_path: Optional[Path] = None
     try:
         os.chdir(str(hawor_repo_dir))
         from scripts.scripts_test_video.detect_track_video import detect_track_video  # type: ignore
@@ -164,13 +178,23 @@ def run_hawor_camera_space(
             vis_mode="cam",
         )
         start_idx, end_idx, seq_folder, _ = detect_track_video(hawor_args)
+        seq_folder_path = Path(seq_folder)
         frame_chunks_all, _ = hawor_motion_estimation(hawor_args, start_idx, end_idx, seq_folder)
-        parsed = _standardize_hand_dict(frame_chunks_all, num_frames=frames_rgb.shape[0])
+        hawor_n_frames = max(1, int(end_idx) - int(start_idx))
+        parsed = _standardize_hand_dict(
+            frame_chunks_all,
+            num_frames=frames_rgb.shape[0],
+            src_num_frames=hawor_n_frames,
+            seq_folder=seq_folder_path,
+        )
         if np.any(parsed["left_valid"]) or np.any(parsed["right_valid"]):
             return parsed
-        return _parse_hawor_output_cache(Path(seq_folder), tmp_video_path.stem, num_frames=frames_rgb.shape[0])
+        return _parse_hawor_output_cache(seq_folder_path, tmp_video_path.stem, num_frames=frames_rgb.shape[0])
     finally:
+        torch.load = orig_torch_load  # type: ignore[assignment]
         os.chdir(orig_cwd)
+        if seq_folder_path is not None and seq_folder_path.exists():
+            shutil.rmtree(seq_folder_path, ignore_errors=True)
 
 
 def _parse_hawor_output_cache(hawor_repo_dir: Path, seq_stem: str, num_frames: int) -> Dict[str, np.ndarray]:
@@ -201,7 +225,21 @@ def _parse_hawor_output_cache(hawor_repo_dir: Path, seq_stem: str, num_frames: i
     return _standardize_hand_dict(raw, num_frames=num_frames)
 
 
-def _standardize_hand_dict(raw: object, num_frames: int) -> Dict[str, np.ndarray]:
+def _resample_time(arr: np.ndarray, target_T: int) -> np.ndarray:
+    """Resample axis-0 from HaWoR's 30-FPS frame count cleanly to Stage 2's `target_T` frames."""
+    src_T = arr.shape[0]
+    if src_T == target_T:
+        return arr
+    idx = np.rint(np.linspace(0, src_T - 1, target_T)).astype(int)
+    return arr[idx]
+
+
+def _standardize_hand_dict(
+    raw: object,
+    num_frames: int,
+    src_num_frames: Optional[int] = None,
+    seq_folder: Optional[Path] = None,
+) -> Dict[str, np.ndarray]:
     """Normalize HaWoR / MANO output dictionary into standard `(T, 778, 3)` & `(T, 21, 3)` arrays."""
     T = num_frames
     out = {
@@ -214,7 +252,12 @@ def _standardize_hand_dict(raw: object, num_frames: int) -> Dict[str, np.ndarray
         "faces_right": np.zeros((0, 3), dtype=np.int32),
         "faces_left": np.zeros((0, 3), dtype=np.int32),
     }
+
+    # Check if HaWoR wrote per-side `.npy`/`.npz`/`.pkl` motion files inside `seq_folder`
     if not isinstance(raw, dict):
+        if seq_folder is not None:
+            saved = sorted(p.relative_to(seq_folder).as_posix() for p in seq_folder.rglob("*") if p.is_file() and p.suffix in (".npy", ".npz", ".pkl", ".pt"))
+            print(f"[Stage 3][HaWoR debug] frame_chunks_all type={type(raw).__name__}, saved_files={saved[:12]}")
         return out
 
     for side_key, prefix in [(0, "left"), (1, "right"), ("left", "left"), ("right", "right")]:
@@ -223,16 +266,22 @@ def _standardize_hand_dict(raw: object, num_frames: int) -> Dict[str, np.ndarray
             v = np.asarray(sub.get("verts", sub.get("vertices", [])))
             j = np.asarray(sub.get("joints", sub.get("keypoints_3d", [])))
             if v.ndim == 3 and v.shape[1] == 778:
-                n = min(T, v.shape[0])
-                out[f"{prefix}_verts_cam"][:n] = v[:n]
-                out[f"{prefix}_valid"][:n] = np.linalg.norm(v[:n].mean(axis=1), axis=-1) > 1e-5
+                v_rs = _resample_time(v, T)
+                out[f"{prefix}_verts_cam"] = v_rs.astype(np.float32)
+                out[f"{prefix}_valid"] = np.linalg.norm(v_rs.mean(axis=1), axis=-1) > 1e-5
             if j.ndim == 3 and j.shape[1] >= 21:
-                n = min(T, j.shape[0])
-                out[f"{prefix}_joints_cam"][:n] = j[:n, :21]
+                j_rs = _resample_time(j[:, :21], T)
+                out[f"{prefix}_joints_cam"] = j_rs.astype(np.float32)
     if "faces" in raw:
         f_arr = np.asarray(raw["faces"], dtype=np.int32)
         out["faces_right"] = f_arr
         out["faces_left"] = f_arr[:, [0, 2, 1]]
+
+    if not (np.any(out["left_valid"]) or np.any(out["right_valid"])):
+        saved = []
+        if seq_folder is not None:
+            saved = sorted(p.relative_to(seq_folder).as_posix() for p in seq_folder.rglob("*") if p.is_file() and p.suffix in (".npy", ".npz", ".pkl", ".pt"))
+        print(f"[Stage 3][HaWoR debug] keys={list(raw.keys())}, saved_files={saved[:12]}")
     return out
 
 
