@@ -105,6 +105,11 @@ def align_cam_hand_to_moge_table(
     return verts_world, joints_world
 
 
+_HAWOR_CAPTURED_FRAMES: list = []
+_HAWOR_CAPTURED_FACES: list = []
+_HAWOR_IMG_HW: list = [720, 960]
+
+
 def run_hawor_camera_space(
     frames_rgb: np.ndarray,
     fps: float,
@@ -129,43 +134,44 @@ def run_hawor_camera_space(
     if str(hawor_repo_dir) not in sys.path:
         sys.path.insert(0, str(hawor_repo_dir))
 
-    # Stub `lib.vis.renderer` so PyTorch3D is never required during headless geometry extraction
-    captured_frames: list[tuple[np.ndarray, np.ndarray]] = []
-    captured_faces: list[np.ndarray] = []
+    # Reset module-level capture buffers before each video (since hawor_video caches its Renderer import!)
+    _HAWOR_CAPTURED_FRAMES.clear()
+    _HAWOR_CAPTURED_FACES.clear()
+    _HAWOR_IMG_HW[0], _HAWOR_IMG_HW[1] = int(frames_rgb.shape[1]), int(frames_rgb.shape[2])
 
-    stub_mod = types.ModuleType("lib.vis.renderer")
-    H_img, W_img = frames_rgb.shape[1], frames_rgb.shape[2]
+    # Stub `lib.vis.renderer` ONCE so PyTorch3D is never required during headless geometry extraction
+    if "lib.vis.renderer" not in sys.modules:
+        stub_mod = types.ModuleType("lib.vis.renderer")
 
-    class _DummyRenderer:
-        def __init__(self, *args, **kwargs):
-            # TRAM/HaWoR Renderer signature: Renderer(width, height, focal_length, device, faces=None)
-            self.W = int(args[0]) if len(args) >= 2 and isinstance(args[0], (int, np.integer)) else int(kwargs.get("width", W_img))
-            self.H = int(args[1]) if len(args) >= 2 and isinstance(args[1], (int, np.integer)) else int(kwargs.get("height", H_img))
+        class _DummyRenderer:
+            def __init__(self, *args, **kwargs):
+                self.W = int(args[0]) if len(args) >= 2 and isinstance(args[0], (int, np.integer)) else int(kwargs.get("width", _HAWOR_IMG_HW[1]))
+                self.H = int(args[1]) if len(args) >= 2 and isinstance(args[1], (int, np.integer)) else int(kwargs.get("height", _HAWOR_IMG_HW[0]))
 
-        def create_camera_from_cv(self, *args, **kwargs):
-            return None, None
+            def create_camera_from_cv(self, *args, **kwargs):
+                return None, None
 
-        def render_multiple(self, verts, faces, verts_color, *args, **kwargs):
-            v_np = verts[0].detach().cpu().numpy() if hasattr(verts, "detach") else np.asarray(verts[0])
-            c_np = verts_color[0].detach().cpu().numpy() if hasattr(verts_color, "detach") else np.asarray(verts_color[0])
-            captured_frames.append((v_np.astype(np.float32), c_np.astype(np.float32)))
-            if not captured_faces:
-                f_np = faces[0].detach().cpu().numpy() if hasattr(faces, "detach") else np.asarray(faces)
-                if f_np.ndim == 3:
-                    f_np = f_np[0]
-                captured_faces.append(f_np.astype(np.int32))
-            return (
-                np.zeros((self.H, self.W, 3), dtype=np.uint8),
-                np.zeros((self.H, self.W), dtype=np.uint8),
-            )
+            def render_multiple(self, verts, faces, verts_color, *args, **kwargs):
+                v_np = verts[0].detach().cpu().numpy() if hasattr(verts, "detach") else np.asarray(verts[0])
+                c_np = verts_color[0].detach().cpu().numpy() if hasattr(verts_color, "detach") else np.asarray(verts_color[0])
+                _HAWOR_CAPTURED_FRAMES.append((v_np.astype(np.float32), c_np.astype(np.float32)))
+                if not _HAWOR_CAPTURED_FACES:
+                    f_np = faces[0].detach().cpu().numpy() if hasattr(faces, "detach") else np.asarray(faces)
+                    if f_np.ndim == 3:
+                        f_np = f_np[0]
+                    _HAWOR_CAPTURED_FACES.append(f_np.astype(np.int32))
+                return (
+                    np.zeros((self.H, self.W, 3), dtype=np.uint8),
+                    np.zeros((self.H, self.W), dtype=np.uint8),
+                )
 
-        def __getattr__(self, name):
-            def _noop(*args, **kwargs):
-                return np.zeros((self.H, self.W, 3), dtype=np.uint8)
-            return _noop
+            def __getattr__(self, name):
+                def _noop(*args, **kwargs):
+                    return np.zeros((self.H, self.W, 3), dtype=np.uint8)
+                return _noop
 
-    stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
-    sys.modules["lib.vis.renderer"] = stub_mod
+        stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
+        sys.modules["lib.vis.renderer"] = stub_mod
 
     # PyTorch 2.6+ defaults `weights_only=True` (and Lightning passes `weights_only=None`),
     # which rejects OmegaConf DictConfig objects inside HaWoR's official `.ckpt` files.
@@ -218,10 +224,10 @@ def run_hawor_camera_space(
             return parsed
 
         # Fallback: extract exact 3D MANO meshes captured directly from HaWoR's render_multiple hook!
-        if captured_frames:
+        if _HAWOR_CAPTURED_FRAMES:
             return _extract_from_captured_render(
-                captured_frames=captured_frames,
-                captured_faces=captured_faces[0] if captured_faces else np.zeros((0, 3), dtype=np.int32),
+                captured_frames=list(_HAWOR_CAPTURED_FRAMES),
+                captured_faces=_HAWOR_CAPTURED_FACES[0] if _HAWOR_CAPTURED_FACES else np.zeros((0, 3), dtype=np.int32),
                 hawor_repo_dir=hawor_repo_dir,
                 target_T=frames_rgb.shape[0],
             )
