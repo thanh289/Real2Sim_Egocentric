@@ -67,10 +67,14 @@ def run_sam2_bidirectional(
     tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_frames_"))
     try:
         dump_frames_to_jpeg_dir(frames_rgb, tmp_dir)
-        predictor = SAM2VideoPredictor.from_pretrained(model_id, device=device)
+        dev = torch.device(device)
+        if dev.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.set_device(dev)
+        predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev)
+        predictor = predictor.to(dev).eval()
 
         amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-        with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype):
+        with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, enabled=(dev.type == "cuda")):
             # Pass 1: Forward propagation from prompt frames
             state_fwd = predictor.init_state(video_path=str(tmp_dir))
             _register_sam2_prompts(predictor, state_fwd, s1_arrays, s1_meta, device)
