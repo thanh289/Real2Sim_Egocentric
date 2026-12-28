@@ -201,6 +201,48 @@ def _run_lk_flow_tracker(
     return tracks, vis
 
 
+def clean_temporal_object_masks(obj_masks: np.ndarray, anchor_t: int) -> np.ndarray:
+    """Keep only the single connected component temporally consistent with `anchor_t`.
+
+    Fixes backward-propagation mask bleed at Frame 0 (e.g. SAM 2 leaking a second disconnected island
+    onto an adjacent yellow corn cob next to the green bell pepper, which previously merged both
+    objects into one giant yellow rectangular block!).
+    """
+    T, H, W = obj_masks.shape
+    cleaned = np.zeros_like(obj_masks, dtype=bool)
+    anchor_t = int(np.clip(anchor_t if anchor_t >= 0 else T // 3, 0, T - 1))
+
+    def _keep_best_cc(mask_2d: np.ndarray, ref_xy: Optional[np.ndarray]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        u8 = mask_2d.astype(np.uint8)
+        n_cc, labels, stats, centroids = cv2.connectedComponentsWithStats(u8, connectivity=8)
+        if n_cc <= 1:
+            return np.zeros_like(mask_2d, dtype=bool), ref_xy
+        best_id = 0
+        best_val = -1e9
+        for cid in range(1, n_cc):
+            area = int(stats[cid, cv2.CC_STAT_AREA])
+            if area < 25:
+                continue
+            c_xy = centroids[cid]
+            dist_pen = float(np.linalg.norm(c_xy - ref_xy)) * 4.0 if ref_xy is not None else 0.0
+            val = min(float(area), 5000.0) - dist_pen * 25.0
+            if val > best_val:
+                best_val = val
+                best_id = cid
+        if best_id == 0:
+            return np.zeros_like(mask_2d, dtype=bool), ref_xy
+        return (labels == best_id), centroids[best_id]
+
+    cleaned[anchor_t], ref = _keep_best_cc(obj_masks[anchor_t], None)
+    cur_ref = ref
+    for t in range(anchor_t + 1, T):
+        cleaned[t], cur_ref = _keep_best_cc(obj_masks[t], cur_ref)
+    cur_ref = ref
+    for t in range(anchor_t - 1, -1, -1):
+        cleaned[t], cur_ref = _keep_best_cc(obj_masks[t], cur_ref)
+    return cleaned
+
+
 def extract_object_rgb_color(frame_rgb_0: np.ndarray, obj_mask_0: np.ndarray) -> list[float]:
     """Extract vivid median RGB color `[r, g, b]` in `[0, 1]` from interior pixels of Frame-0 object mask."""
     erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -404,8 +446,19 @@ def optimize_hand_object_table_trajectories(
     )
     corners_local = signs * half_ext[None, :]  # (8, 3)
 
+    # Gate contact strictly to frames where a hand is ACTUALLY near (< 8.5 cm) the raw tracked object!
+    # Prevents departing hand after release (e.g. f=52..67) from dragging the placed object away.
+    near_hand = torch.zeros(T, dtype=torch.bool, device=device)
+    for h_j0, h_val in [(lj0, lv_valid), (rj0, rv_valid)]:
+        if h_val.any():
+            tips0 = h_j0[:, FINGERTIP_INDICES, :]
+            rel0 = tips0 - p_obj0[:, None, :]
+            loc0 = torch.einsum("tij,tkj->tki", R_obj.transpose(1, 2), rel0)
+            surf_d0 = torch.relu(loc0.abs() - half_ext[None, None, :]).norm(dim=-1).min(dim=-1).values
+            near_hand = near_hand | (h_val & (surf_d0 < 0.085))
+
     lifted = (p_obj0[:, 2] - p_obj0[0, 2]) > scfg.lift_height_thresh_m
-    active_contact = torch.tensor(contact_flags > 0, dtype=torch.bool, device=device) | lifted
+    active_contact = near_hand & (torch.tensor(contact_flags > 0, dtype=torch.bool, device=device) | lifted)
 
     d_obj = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
     d_left = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
@@ -482,7 +535,8 @@ def optimize_hand_object_table_trajectories(
                 acc_r = rj[:, 0][2:] - 2.0 * rj[:, 0][1:-1] + rj[:, 0][:-2]
                 loss_smooth = loss_smooth + acc_r.pow(2).mean()
 
-        loss_prior = d_obj.pow(2).mean() + d_left.pow(2).mean() + d_right.pow(2).mean()
+        # Keep object anchored strongly to its observed 3D trajectory; pull hand fingertips onto object
+        loss_prior = 8.0 * d_obj.pow(2).mean() + d_left.pow(2).mean() + d_right.pow(2).mean()
 
         total_loss = (
             scfg.w_table * loss_table
@@ -518,7 +572,10 @@ def process_video_stage4(
     frames_rgb, _, _ = read_video_frames(
         vid_path, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
     )
-    obj_masks = unpack_bool_masks(s2_arrays["obj_masks_packed"], width=W)
+    raw_obj_masks = unpack_bool_masks(s2_arrays["obj_masks_packed"], width=W)
+    anchor_t = int(s2_meta.get("contact_frame_idx", raw_obj_masks.shape[0] // 3))
+    obj_masks = clean_temporal_object_masks(raw_obj_masks, anchor_t=anchor_t)
+
     left_masks = unpack_bool_masks(s2_arrays["left_masks_packed"], width=W)
     right_masks = unpack_bool_masks(s2_arrays["right_masks_packed"], width=W)
     hand_union = left_masks | right_masks
@@ -527,8 +584,22 @@ def process_video_stage4(
     intrinsics_px = s2_arrays["intrinsics_px"].astype(np.float64)
     T_world_from_cam = s2_arrays["T_world_from_cam"].astype(np.float64)
 
-    obj_pts_0 = s2_arrays["obj_pts_world_0"].astype(np.float64)
-    obj_rgb_0 = extract_object_rgb_color(frames_rgb[0], obj_masks[0])
+    # Recompute clean Frame-0 3D object point cloud from the single-component cleaned mask!
+    clean_f = 0 if np.count_nonzero(obj_masks[0] & (~hand_union[0]) & valid_depth[0]) >= 25 else anchor_t
+    ys0, xs0 = np.where(obj_masks[clean_f] & (~hand_union[clean_f]) & valid_depth[clean_f])
+    if xs0.size >= 25:
+        pts_w0, ok0 = backproject_pixels_to_world(
+            np.stack([xs0, ys0], axis=-1).astype(np.float32),
+            depth_maps[clean_f],
+            valid_depth[clean_f],
+            intrinsics_px[clean_f],
+            T_world_from_cam[clean_f],
+        )
+        obj_pts_0 = pts_w0[ok0].astype(np.float64)
+    else:
+        obj_pts_0 = s2_arrays["obj_pts_world_0"].astype(np.float64)
+
+    obj_rgb_0 = extract_object_rgb_color(frames_rgb[clean_f], obj_masks[clean_f])
     asset = build_tabletop_object_asset(
         obj_points_world=obj_pts_0,
         out_mesh_dir=mesh_out_dir,
@@ -618,6 +689,7 @@ def process_video_stage4(
             "right_valid": r_valid.astype(np.uint8),
             "contact_flags": s2_arrays["contact_flags"].astype(np.uint8),
             "T_world_from_cam_0": T_world_from_cam[0].astype(np.float32),
+            "clean_obj_masks_packed": np.packbits(obj_masks, axis=-1),
         },
         meta=s4_meta,
     )

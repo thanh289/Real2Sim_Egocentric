@@ -501,7 +501,10 @@ def export_batch_stage5(
             if stage2_dir is not None and (stage2_dir / f"{vid_name}.npz").exists():
                 s2_arr, s2_m = load_stage_npz(stage2_dir / f"{vid_name}.npz")
                 w_m = int(s2_m["width"])
-                om = unpack_bool_masks(s2_arr["obj_masks_packed"], width=w_m)
+                if "clean_obj_masks_packed" in arrays:
+                    om = unpack_bool_masks(arrays["clean_obj_masks_packed"], width=w_m)
+                else:
+                    om = unpack_bool_masks(s2_arr["obj_masks_packed"], width=w_m)
                 lm = unpack_bool_masks(s2_arr["left_masks_packed"], width=w_m)
                 rm = unpack_bool_masks(s2_arr["right_masks_packed"], width=w_m)
 
