@@ -11,6 +11,7 @@ Prevents the 'Two World Coordinate Systems Clash' (`HaWoR` DROID-SLAM world vs. 
 from __future__ import annotations
 
 import argparse
+import inspect
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,13 @@ import cv2
 import numpy as np
 from scipy.signal import savgol_filter
 from tqdm import tqdm
+
+# Python 3.12/3.13 + NumPy 2.x compatibility shim for legacy MANO `.pkl` files loaded via chumpy
+if not hasattr(inspect, "getargspec"):
+    inspect.getargspec = inspect.getfullargspec  # type: ignore[attr-defined]
+for _alias, _builtin in [("bool", bool), ("int", int), ("float", float), ("complex", complex), ("object", object), ("str", str)]:
+    if not hasattr(np, _alias):
+        setattr(np, _alias, _builtin)
 
 from real2sim_ego.config import PipelineConfig, load_config
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
