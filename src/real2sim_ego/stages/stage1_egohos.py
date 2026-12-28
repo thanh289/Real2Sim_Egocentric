@@ -10,6 +10,9 @@ Runs in an isolated legacy environment (mmcv-full==1.6.0 / MMSegmentation v0.x) 
 from __future__ import annotations
 
 import argparse
+import atexit
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 import cv2
@@ -71,7 +74,11 @@ def isolate_touched_component(
 
 
 class EgoHOSAdapter:
-    """Thin wrapper around `owenzlz/EgoHOS` MMSegmentation segmentors."""
+    """Thin wrapper around `owenzlz/EgoHOS` 3-stage cascaded MMSegmentation models:
+    1) `seg_twohands_ccda`       -> `<tmp>/pred_twohands/frame.png`
+    2) `twohands_to_cb_ccda`     -> `<tmp>/pred_cb/frame.png` (contact boundary)
+    3) `twohands_cb_to_obj1_ccda` -> reads `images/`, `pred_twohands/`, `pred_cb/` by file path!
+    """
 
     def __init__(self, egohos_root: str | Path, device: str = "cuda:0") -> None:
         from mmseg.apis import inference_segmentor, init_segmentor  # type: ignore
@@ -81,29 +88,55 @@ class EgoHOSAdapter:
         work_dirs = root / "work_dirs"
 
         hands_dir = self._find_subdir(work_dirs, ["seg_twohands_ccda", "seg_twohands"])
-        obj1_dir = self._find_subdir(work_dirs, ["twohands_to_obj1_ccda", "seg_obj1_ccda", "obj1"])
+        obj1_dir = self._find_subdir(
+            work_dirs,
+            ["twohands_cb_to_obj1_ccda", "twohands_to_obj1_ccda", "seg_obj1_ccda", "obj1"],
+        )
+        cb_dir = self._find_subdir_optional(work_dirs, ["twohands_to_cb_ccda", "to_cb"])
 
         self.hand_model = init_segmentor(
             str(self._find_file(hands_dir, "*.py")),
             str(self._find_file(hands_dir, "*.pth")),
             device=device,
         )
+        self.cb_model = None
+        if cb_dir is not None and "cb" in obj1_dir.name:
+            self.cb_model = init_segmentor(
+                str(self._find_file(cb_dir, "*.py")),
+                str(self._find_file(cb_dir, "*.pth")),
+                device=device,
+            )
         self.obj1_model = init_segmentor(
             str(self._find_file(obj1_dir, "*.py")),
             str(self._find_file(obj1_dir, "*.pth")),
             device=device,
         )
 
+        # EgoHOS custom encoder_decoder.py resolves `pred_twohands` & `pred_cb` relative to img_file path
+        self._tmp_root = Path(tempfile.mkdtemp(prefix="egohos_cascade_"))
+        self._img_dir = self._tmp_root / "images"
+        self._hands_dir = self._tmp_root / "pred_twohands"
+        self._cb_dir = self._tmp_root / "pred_cb"
+        self._img_dir.mkdir(parents=True, exist_ok=True)
+        self._hands_dir.mkdir(parents=True, exist_ok=True)
+        self._cb_dir.mkdir(parents=True, exist_ok=True)
+        atexit.register(lambda p=self._tmp_root: shutil.rmtree(p, ignore_errors=True))
+
     @staticmethod
-    def _find_subdir(parent: Path, candidates: list[str]) -> Path:
+    def _find_subdir_optional(parent: Path, candidates: list[str]) -> Optional[Path]:
         for name in candidates:
             p = parent / name
             if p.exists():
                 return p
         matches = [p for p in parent.glob("*") if p.is_dir() and any(c in p.name for c in candidates)]
-        if not matches:
+        return matches[0] if matches else None
+
+    @classmethod
+    def _find_subdir(cls, parent: Path, candidates: list[str]) -> Path:
+        found = cls._find_subdir_optional(parent, candidates)
+        if found is None:
             raise FileNotFoundError(f"Could not find EgoHOS checkpoint folder in {parent} matching {candidates}")
-        return matches[0]
+        return found
 
     @staticmethod
     def _find_file(folder: Path, pattern: str) -> Path:
@@ -115,13 +148,25 @@ class EgoHOSAdapter:
     def predict_frame(self, frame_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(left_hand_mask, right_hand_mask, active_obj1_mask)` as uint8 `{0, 1}` arrays."""
         frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
-        hand_pred = np.asarray(self._infer_fn(self.hand_model, frame_bgr)[0])
+        # Use `.png` filename everywhere so both basename and stem+".png" resolve identically
+        img_path = self._img_dir / "frame.png"
+        hands_path = self._hands_dir / "frame.png"
+        cb_path = self._cb_dir / "frame.png"
+        cv2.imwrite(str(img_path), frame_bgr)
+
+        # Stage A: Two-hand segmentation
+        hand_pred = np.asarray(self._infer_fn(self.hand_model, str(img_path))[0], dtype=np.uint8)
+        cv2.imwrite(str(hands_path), hand_pred)
         left_mask = (hand_pred == 1).astype(np.uint8)
         right_mask = (hand_pred == 2).astype(np.uint8)
 
-        # EgoHOS obj1 models either take raw BGR or 4/5-channel input depending on config;
-        # standard `seg_obj1_ccda` takes BGR directly via inference_segmentor.
-        obj_pred = np.asarray(self._infer_fn(self.obj1_model, frame_bgr)[0])
+        # Stage B: Contact boundary segmentation (if obj1 model requires pred_cb)
+        if self.cb_model is not None:
+            cb_pred = np.asarray(self._infer_fn(self.cb_model, str(img_path))[0], dtype=np.uint8)
+            cv2.imwrite(str(cb_path), cb_pred)
+
+        # Stage C: First-order active object segmentation reading images/ + pred_twohands/ (+ pred_cb/)
+        obj_pred = np.asarray(self._infer_fn(self.obj1_model, str(img_path))[0], dtype=np.uint8)
         obj1_mask = (obj_pred > 0).astype(np.uint8)
         return left_mask, right_mask, obj1_mask
 
