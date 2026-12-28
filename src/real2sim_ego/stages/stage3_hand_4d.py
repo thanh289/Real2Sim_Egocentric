@@ -156,7 +156,7 @@ def run_hawor_camera_space(
                 captured_faces.append(f_np.astype(np.int32))
             return (
                 np.zeros((self.H, self.W, 3), dtype=np.uint8),
-                np.zeros((self.H, self.W, 1), dtype=np.uint8),
+                np.zeros((self.H, self.W), dtype=np.uint8),
             )
 
         def __getattr__(self, name):
