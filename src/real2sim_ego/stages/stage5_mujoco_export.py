@@ -174,6 +174,9 @@ def generate_mujoco_mjcf_xml(
 
     p0 = f"{init_obj_pos[0]:.4f} {init_obj_pos[1]:.4f} {init_obj_pos[2]:.4f}"
     q0 = f"{init_obj_quat_wxyz[0]:.5f} {init_obj_quat_wxyz[1]:.5f} {init_obj_quat_wxyz[2]:.5f} {init_obj_quat_wxyz[3]:.5f}"
+    cx, cy = float(init_obj_pos[0]), float(init_obj_pos[1])
+    cam_pos = f"{cx:.4f} {cy - 0.48:.4f} 0.5600"
+    light_pos = f"{cx:.4f} {cy - 0.20:.4f} 1.4000"
     mesh_block = "\n".join(mesh_assets_xml)
     obj_geom_block = "\n".join(obj_geoms_xml)
     hands_block = "\n".join(hand_bodies_xml)
@@ -195,8 +198,9 @@ def generate_mujoco_mjcf_xml(
   </asset>
 
   <worldbody>
-    <light pos="0.0 -0.2 1.4" dir="0 0.15 -1" directional="true" castshadow="true"/>
-    <camera name="ego_overview" pos="0.0 -0.55 0.62" xyaxes="1 0 0 0 0.72 0.69" fovy="52"/>
+    <light pos="{light_pos}" dir="0 0.15 -1" directional="true" castshadow="true"/>
+    <camera name="ego_overview" pos="{cam_pos}" xyaxes="1 0 0 0 0.72 0.69" fovy="52"/>
+    <camera name="top_down" pos="{cx:.4f} {cy:.4f} 0.7500" xyaxes="1 0 0 0 1 0" fovy="50"/>
 
     <!-- z = 0 RANSAC-aligned tabletop plane -->
     <geom name="tabletop" type="plane" size="1.2 1.2 0.02" pos="0 0 0"

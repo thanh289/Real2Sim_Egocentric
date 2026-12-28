@@ -104,8 +104,8 @@ def track_points_2d_spatracker_or_flow(
     if backend == "spatracker_v2":
         try:
             return _run_spatracker_v2_2d(frames_rgb, seed_uv_0, obj_masks, hand_union_masks, model_id, device)
-        except ImportError:
-            print("[Stage 4] SpaTrackerV2 package not found; falling back to `flow_moge` 3D point tracker.")
+        except Exception as exc:
+            print(f"[Stage 4] SpaTrackerV2 unavailable ({type(exc).__name__}: {exc}); falling back to `flow_moge` 3D point tracker.")
 
     return _run_lk_flow_tracker(frames_rgb, seed_uv_0, obj_masks, hand_union_masks)
 

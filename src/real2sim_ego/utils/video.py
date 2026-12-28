@@ -78,19 +78,34 @@ def dump_frames_to_jpeg_dir(frames_rgb: np.ndarray, tmp_dir: str | Path) -> Path
 
 
 def write_mp4(out_path: str | Path, frames_rgb: Sequence[np.ndarray], fps: float = 15.0) -> Path:
-    """Save RGB uint8 frames to an `.mp4` file."""
+    """Save RGB uint8 frames to an HTML5-playable H.264 `.mp4` (falling back to OpenCV `mp4v`)."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not frames_rgb:
         raise ValueError("Cannot write empty frames_rgb to MP4.")
-    h, w = frames_rgb[0].shape[:2]
-    writer = cv2.VideoWriter(
-        str(out_path),
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        float(fps),
-        (w, h),
-    )
-    for rgb in frames_rgb:
-        writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    writer.release()
-    return out_path
+    try:
+        import imageio.v2 as imageio  # type: ignore
+
+        with imageio.get_writer(
+            str(out_path),
+            fps=float(fps),
+            codec="libx264",
+            pixelformat="yuv420p",
+            macro_block_size=1,
+            ffmpeg_log_level="error",
+        ) as writer:
+            for rgb in frames_rgb:
+                writer.append_data(np.asarray(rgb, dtype=np.uint8))
+        return out_path
+    except Exception:
+        h, w = frames_rgb[0].shape[:2]
+        writer = cv2.VideoWriter(
+            str(out_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            float(fps),
+            (w, h),
+        )
+        for rgb in frames_rgb:
+            writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        writer.release()
+        return out_path
