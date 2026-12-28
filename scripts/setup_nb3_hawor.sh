@@ -18,9 +18,9 @@ pip install -q --no-deps --no-build-isolation \
   "git+https://github.com/mattloper/chumpy@9b045ff5d6588a24a0bab52c83f032e2ba433e17" \
   || pip install -q --no-deps --no-build-isolation chumpy==0.70
 
-# 2. Core HaWoR + WiLoR dependencies (without re-triggering isolated chumpy build)
-pip install -q huggingface_hub timm einops yacs scikit-image smplx opencv-python-headless scipy pyyaml tqdm shapely trimesh ultralytics
-pip install -q --no-build-isolation "git+https://github.com/warmshao/WiLoR-mini.git" || true
+# 2. Core HaWoR + WiLoR dependencies (use --no-deps on WiLoR-mini to avoid clashing with Kaggle torchvision+cu130)
+pip install -q huggingface_hub timm einops yacs scikit-image smplx opencv-python-headless scipy pyyaml tqdm shapely trimesh ultralytics roma omegaconf hydra-core
+pip install -q --no-deps --no-build-isolation "git+https://github.com/warmshao/WiLoR-mini.git" || true
 
 # 3. Install or build DROID-SLAM CUDA wheels (5 seconds if cached in /kaggle/input/hawor-wheels!)
 if compgen -G "${WHEEL_CACHE_IN}/*.whl" > /dev/null; then

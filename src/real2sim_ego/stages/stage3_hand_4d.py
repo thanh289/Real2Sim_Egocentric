@@ -112,44 +112,65 @@ def run_hawor_camera_space(
     hawor_repo_dir: Path,
     tmp_video_path: Path,
 ) -> Dict[str, np.ndarray]:
-    """Run `ThunderVVV/HaWoR` in camera-space 4D mode (temporal + motion infiller) using MoGe-2 focal."""
+    """Run `ThunderVVV/HaWoR` camera-space 4D hand motion directly WITHOUT `pytorch3d` or `DROID-SLAM`.
+
+    HaWoR's `hawor_video.py` only imports `lib.vis.renderer.Renderer` (which requires `pytorch3d`)
+    for optional RGB overlay rendering. Stubbing `lib.vis.renderer` and calling `detect_track_video`
+    + `hawor_motion_estimation` directly skips both `pytorch3d` AND `hawor_slam` cleanly.
+    """
+    import os
+    import types
+    from argparse import Namespace
+
     write_mp4(tmp_video_path, list(frames_rgb), fps=fps)
     hawor_repo_dir = hawor_repo_dir.resolve()
     if str(hawor_repo_dir) not in sys.path:
         sys.path.insert(0, str(hawor_repo_dir))
 
-    # Execute HaWoR's camera-space pipeline or CLI wrapper saving camera-space MANO vertices/joints
-    helper_dump = tmp_video_path.with_suffix(".hawor_cam.npz")
-    runner_code = f"""
-import sys, os, glob, pickle
-import numpy as np
-import torch
-sys.path.insert(0, r"{hawor_repo_dir}")
+    # Stub `lib.vis.renderer` so PyTorch3D is never required during headless geometry extraction
+    if "lib.vis.renderer" not in sys.modules:
+        stub_mod = types.ModuleType("lib.vis.renderer")
 
-# Invoke HaWoR pipeline via its standard demo components in cam mode and export per-frame MANO outputs
-from lib.pipeline.hawor_pipeline import HaWoRPipeline  # standard HaWoR pipeline entrypoint if present
-"""
-    # Because upstream HaWoR demo.py saves sequence predictions under its output cache folder,
-    # we first invoke demo.py `--vis_mode cam --img_focal <focal>` and parse its saved `.npy`/`.pkl` dump,
-    # or use direct module import when available.
-    cmd = [
-        sys.executable,
-        "demo.py",
-        "--video_path",
-        str(tmp_video_path),
-        "--vis_mode",
-        "cam",
-        "--img_focal",
-        f"{focal_px:.2f}",
-    ]
-    proc = subprocess.run(cmd, cwd=str(hawor_repo_dir), capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"HaWoR demo.py failed (code {proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        class _DummyRenderer:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        stub_mod.Renderer = _DummyRenderer  # type: ignore[attr-defined]
+        sys.modules["lib.vis.renderer"] = stub_mod
+
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(str(hawor_repo_dir))
+        from scripts.scripts_test_video.detect_track_video import detect_track_video  # type: ignore
+        from scripts.scripts_test_video.hawor_video import hawor_motion_estimation  # type: ignore
+
+        ckpt = hawor_repo_dir / "weights" / "hawor" / "checkpoints" / "hawor.ckpt"
+        infiller = hawor_repo_dir / "weights" / "hawor" / "checkpoints" / "infiller.pt"
+        if not ckpt.exists():
+            ckpts = sorted(hawor_repo_dir.rglob("hawor.ckpt"))
+            if ckpts:
+                ckpt = ckpts[0]
+        if not infiller.exists():
+            infs = sorted(hawor_repo_dir.rglob("infiller.pt"))
+            if infs:
+                infiller = infs[0]
+
+        hawor_args = Namespace(
+            video_path=str(tmp_video_path.resolve()),
+            input_type="file",
+            img_focal=float(focal_px),
+            checkpoint=str(ckpt),
+            infiller_weight=str(infiller),
+            vis_mode="cam",
         )
-
-    # Locate HaWoR's saved camera-space prediction cache for tmp_video_path.stem
-    return _parse_hawor_output_cache(hawor_repo_dir, tmp_video_path.stem, num_frames=frames_rgb.shape[0])
+        start_idx, end_idx, seq_folder, _ = detect_track_video(hawor_args)
+        frame_chunks_all, _ = hawor_motion_estimation(hawor_args, start_idx, end_idx, seq_folder)
+        parsed = _standardize_hand_dict(frame_chunks_all, num_frames=frames_rgb.shape[0])
+        if np.any(parsed["left_valid"]) or np.any(parsed["right_valid"]):
+            return parsed
+        return _parse_hawor_output_cache(Path(seq_folder), tmp_video_path.stem, num_frames=frames_rgb.shape[0])
+    finally:
+        os.chdir(orig_cwd)
 
 
 def _parse_hawor_output_cache(hawor_repo_dir: Path, seq_stem: str, num_frames: int) -> Dict[str, np.ndarray]:
