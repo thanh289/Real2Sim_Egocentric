@@ -162,13 +162,19 @@ def run_hawor_camera_space(
             def render_multiple(self, verts, faces, verts_color, *args, **kwargs):
                 v_np = verts.detach().cpu().numpy() if hasattr(verts, "detach") else np.asarray(verts)
                 c_np = verts_color.detach().cpu().numpy() if hasattr(verts_color, "detach") else np.asarray(verts_color)
-                # Normalize ANY tensor layout `(1, N, 778, 3)`, `(N, 778, 3)`, or `(1, N*778, 3)` -> `(N, 778, 3)`!
+                # Normalize ANY vertex layout `(1, N, 778, 3)`, `(N, 778, 3)`, or `(1, N*778, 3)` -> `(N, 778, 3)`!
                 v_hands = v_np.reshape(-1, 778, 3).astype(np.float32)
-                c_hands = c_np.reshape(-1, 778, 3).astype(np.float32)
+                n_h = v_hands.shape[0]
+                # `verts_color` in HaWoR is per-hand RGBA `(1, N, 4)` (size 4 for 1 hand) or per-vertex `(1, N, 778, 3/4)`
+                c_last = c_np.shape[-1] if c_np.ndim >= 1 and c_np.shape[-1] in (3, 4) else 3
+                if n_h > 0 and c_np.size >= n_h * c_last and (c_np.size % (n_h * c_last) == 0):
+                    c_hands = c_np.reshape(n_h, -1, c_last).mean(axis=1)[:, :3].astype(np.float32)
+                else:
+                    c_hands = np.full((n_h, 3), 0.5, dtype=np.float32)
 
-                # Apply (cam_R, cam_T) if HaWoR passed non-zero camera extrinsics to create_camera_from_cv
+                # Apply (cam_R, cam_T) if HaWoR passed 3x3 / 3x1 extrinsics to create_camera_from_cv
                 r_np, t_np = _HAWOR_LAST_CAM_RT[0], _HAWOR_LAST_CAM_RT[1]
-                if r_np is not None and t_np is not None:
+                if r_np is not None and t_np is not None and r_np.size >= 9 and t_np.size >= 3:
                     r_mat = r_np.reshape(-1, 3, 3)[0].astype(np.float32)
                     t_vec = t_np.reshape(-1, 3)[0].astype(np.float32)
                     v_hands = np.einsum("hij,kj->hik", v_hands, r_mat) + t_vec[None, None, :]
@@ -370,7 +376,7 @@ def _extract_from_captured_render(
 
         for h in range(v_hands.shape[0]):
             v_h = v_hands[h]  # (778, 3) guaranteed!
-            c_h = c_hands[h].mean(axis=0)
+            c_h = c_hands[h]  # (3,) per-hand RGB color guaranteed!
             if np.linalg.norm(v_h.mean(axis=0)) < 1e-5:
                 continue
 
