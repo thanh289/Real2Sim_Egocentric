@@ -66,6 +66,45 @@ def _pca_2d_obb(xy: np.ndarray) -> Tuple[np.ndarray, float, np.ndarray]:
     return best_center, best_yaw, np.maximum(best_half, 0.004)
 
 
+def _extrude_2d_polygon_safe(poly: sgeom.Polygon, height: float) -> trimesh.Trimesh:
+    """Extrude a 2D polygon to height `height` centered on Z=0, with pure-NumPy fan fallback."""
+    try:
+        mesh = trimesh.creation.extrude_polygon(poly, height=height)
+        mesh.apply_translation([0.0, 0.0, -0.5 * height])
+        return mesh
+    except Exception:
+        # Pure-NumPy watertight convex-hull prism extrusion (requires zero external triangulation libs)
+        hull_poly = poly.convex_hull
+        coords = np.asarray(hull_poly.exterior.coords, dtype=np.float64)[:-1]
+        if coords.shape[0] < 3:
+            box = trimesh.creation.box(extents=[0.04, 0.04, height])
+            return box
+        # Ensure counter-clockwise winding in XY
+        area2 = float(np.sum(coords[:, 0] * np.roll(coords[:, 1], -1) - np.roll(coords[:, 0], -1) * coords[:, 1]))
+        if area2 < 0:
+            coords = coords[::-1]
+        n = coords.shape[0]
+        hz = 0.5 * float(height)
+        c_xy = coords.mean(axis=0)
+
+        bot_ring = np.column_stack([coords, np.full(n, -hz)])
+        top_ring = np.column_stack([coords, np.full(n, +hz)])
+        bot_center = np.array([[c_xy[0], c_xy[1], -hz]])
+        top_center = np.array([[c_xy[0], c_xy[1], +hz]])
+        verts = np.vstack([bot_ring, top_ring, bot_center, top_center])
+        ib, it = 2 * n, 2 * n + 1
+
+        faces = []
+        for i in range(n):
+            j = (i + 1) % n
+            # Bottom cap (normal -Z), Top cap (normal +Z), Side quad (2 triangles outward)
+            faces.append([ib, j, i])
+            faces.append([it, n + i, n + j])
+            faces.append([i, j, n + j])
+            faces.append([i, n + j, n + i])
+        return trimesh.Trimesh(vertices=verts, faces=np.asarray(faces, dtype=np.int64), process=True)
+
+
 def build_tabletop_object_asset(
     obj_points_world: np.ndarray,
     out_mesh_dir: str | Path,
@@ -151,13 +190,11 @@ def build_tabletop_object_asset(
     out_mesh_dir = Path(out_mesh_dir)
     out_mesh_dir.mkdir(parents=True, exist_ok=True)
 
-    vis_mesh = trimesh.creation.extrude_polygon(poly, height=measured_h)
-    vis_mesh.apply_translation([0.0, 0.0, -0.5 * measured_h])
+    vis_mesh = _extrude_2d_polygon_safe(poly, height=measured_h)
     vis_path = out_mesh_dir / "object_visual.obj"
     vis_mesh.export(vis_path)
 
-    col_mesh = trimesh.creation.extrude_polygon(poly, height=collision_h)
-    col_mesh.apply_translation([0.0, 0.0, -0.5 * collision_h])
+    col_mesh = _extrude_2d_polygon_safe(poly, height=collision_h)
 
     col_paths: List[str] = []
     try:
