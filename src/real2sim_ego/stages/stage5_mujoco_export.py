@@ -8,7 +8,7 @@ Features:
    - `active_object` supporting `ellipsoid`, `box`, `cylinder`, and `extruded_mesh` (+ CoACD) with
      true RGB color sampled from the video.
    - Full articulated 5-finger MANO hand skeletons: 21 joint spheres + 23 dynamic bone capsules per hand!
-3. Side-by-Side `preview.mp4` (`[Original RGB + Tracked Object Contour | MuJoCo 3D Simulation]`)
+3. Synchronized 2x2 preview: RGB, ego camera, front and right grasp close-ups.
    encoded in browser-ready H.264, plus local interactive desktop 3D viewer (`--view_scene`).
 """
 
@@ -250,6 +250,8 @@ def generate_mujoco_mjcf_xml(
   <worldbody>
     <light pos="{light_pos}" dir="0 0.25 -1" directional="true" castshadow="true"/>
     <camera name="ego_overview" pos="{cam_pos}" xyaxes="1 0 0 0 0.68 0.73" fovy="54"/>
+    <camera name="grasp_front" pos="{cx:.4f} {cy + 0.52:.4f} {init_obj_pos[2] + 0.09:.4f}" xyaxes="-1 0 0 0 -0.173648 0.984808" fovy="34"/>
+    <camera name="grasp_right" pos="{cx + 0.52:.4f} {cy:.4f} {init_obj_pos[2] + 0.09:.4f}" xyaxes="0 1 0 -0.173648 0 0.984808" fovy="34"/>
     <camera name="top_down" pos="{cx:.4f} {cy:.4f} 0.7500" xyaxes="1 0 0 0 1 0" fovy="50"/>
 
     <!-- z = 0 RANSAC-aligned tabletop plane (warm wooden grid) -->
@@ -357,6 +359,33 @@ def set_ego_camera(model, cam_id, arrays, t):
     model.cam_fovy[cam_id] = np.degrees(2*np.arctan(h/(2*K[1,1])))
 
 
+def _grasp_readout(model, data, arrays, frame, pairs):
+    """Signed minimum surface gap for simulated fingertip spheres, not grasp force."""
+    import mujoco
+
+    labels = []
+    for side in ("left", "right"):
+        value = "--"
+        if pairs[side] and arrays[f"{side}_valid"][frame] and hasattr(mujoco, "mj_geomDistance"):
+            distance = min(float(mujoco.mj_geomDistance(model, data, a, b, 0.5, None))
+                           for a, b in pairs[side])
+            if np.isfinite(distance):
+                value = f"{distance * 1000:+.1f}" if distance < 0.5 else ">500"
+        labels.append(f"{side[0].upper()} {value}")
+    return "     ".join(labels)
+
+
+def _caption(image, text, bottom=False):
+    y = image.shape[0] - 34 if bottom else 0
+    band = image[y:y+34]
+    band[:] = (band.astype(np.float32) * .22 + [9, 17, 23]).astype(np.uint8)
+    scale = min(.62, (image.shape[1] - 24) / max(1, cv2.getTextSize(
+        text, cv2.FONT_HERSHEY_SIMPLEX, 1, 1)[0][0]))
+    cv2.putText(image, text, (12, y+23), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                (245, 250, 255), 1, cv2.LINE_AA)
+    return image
+
+
 def render_headless_preview_mp4(
     xml_path: Path,
     s4_arrays: Dict[str, np.ndarray],
@@ -369,7 +398,8 @@ def render_headless_preview_mp4(
     left_masks: Optional[np.ndarray] = None,
     right_masks: Optional[np.ndarray] = None,
 ) -> bool:
-    """Render an offscreen H.264 preview MP4 (side-by-side `[Input | MuJoCo]` when `orig_frames_rgb` given)."""
+    """Render synchronized diagnostic panels at the same simulation state."""
+    renderer = None
     if os.name != "nt" and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "egl"
     try:
@@ -384,41 +414,53 @@ def render_headless_preview_mp4(
         if cam_id >= 0:
             model.cam_pos[cam_id] = np.array([traj_mid_xy[0], traj_mid_xy[1] - 0.54, 0.52])
 
+        # Fixed world directions, following the object with constant magnification.
+        cams = [model.camera(name).id for name in ("grasp_front", "grasp_right")]
+        body = model.body("active_object").id
+        colliders = [int(g) for g in np.flatnonzero(model.geom_bodyid == body)
+                     if model.geom_contype[g] or model.geom_conaffinity[g]]
+        pairs = {side: [(model.geom(f"{side}_jgeom_{tip:02d}").id, g)
+                        for tip in sorted(FINGERTIP_SET) for g in colliders]
+                 for side in ("left", "right")}
+        radius = max((float(model.geom_rbound[g] + np.linalg.norm(model.geom_pos[g]))
+                      for g in colliders), default=.08)
+        distance = max(.54, 5.0 * radius)
+        c, z = np.cos(np.deg2rad(10)), np.sin(np.deg2rad(10))
+        offsets = distance * np.array([[0., c, z], [c, 0., z]])
         renderer = mujoco.Renderer(model, height=height, width=width)
 
-        T = s4_arrays["obj_pos_world"].shape[0]
+        def render(name):
+            renderer.update_scene(data, camera=name)
+            return renderer.render().copy()
+
         frames = []
-        for t in range(T):
+        for t, center in enumerate(s4_arrays["obj_pos_world"]):
             if "T_world_from_cam" in s4_arrays and cam_id >= 0:
                 set_ego_camera(model, cam_id, s4_arrays, t)
+            model.cam_pos[cams] = center + offsets
             set_mujoco_frame_state(model, data, s4_arrays, frame_idx=t, kinematic_object=True)
-            renderer.update_scene(data, camera="ego_overview")
-            sim_rgb = renderer.render().copy()
-            cv2.putText(
-                sim_rgb,
-                "MuJoCo 3D Reconstruction",
-                (12, 28),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255, 255, 255),
-                2,
-            )
-
-            if orig_frames_rgb is not None and t < orig_frames_rgb.shape[0]:
-                om = obj_masks[t] if obj_masks is not None and t < obj_masks.shape[0] else None
-                lm = left_masks[t] if left_masks is not None and t < left_masks.shape[0] else None
-                rm = right_masks[t] if right_masks is not None and t < right_masks.shape[0] else None
-                left_panel = _draw_mask_contours(orig_frames_rgb[t], om, lm, rm, frame_idx=t)
-                left_panel = cv2.resize(left_panel, (width, height), interpolation=cv2.INTER_AREA)
-                frames.append(np.hstack([left_panel, sim_rgb]))
+            ego = _caption(render("ego_overview"), f"EGO     f={t}     {t/fps:.2f} s")
+            if orig_frames_rgb is not None and t < len(orig_frames_rgb):
+                masks = [m[t] if m is not None and t < len(m) else None
+                         for m in (obj_masks, left_masks, right_masks)]
+                rgb = _draw_mask_contours(orig_frames_rgb[t], *masks, frame_idx=t)
+                ref = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
             else:
-                frames.append(sim_rgb)
-        renderer.close()
+                ref = _caption(render("top_down"), "TOP    /    fixed")
+            front = _caption(render("grasp_front"), "FRONT    /    object follow")
+            right = _caption(render("grasp_right"), "RIGHT    /    object follow")
+            gap = _grasp_readout(model, data, s4_arrays, t, pairs)
+            _caption(front, "Nearest fingertip (mm)     " + gap, bottom=True)
+            _caption(right, "+ gap     /     - penetration     /     -- unavailable", bottom=True)
+            frames.append(np.vstack((np.hstack((ref, ego)), np.hstack((front, right)))))
         write_mp4(out_mp4_path, frames, fps=fps)
         return True
     except Exception as exc:
         print(f"[Stage 5] Offscreen preview render skipped ({exc}). XML + trajectory are still saved.")
         return False
+    finally:
+        if renderer is not None:
+            renderer.close()
 
 
 def launch_interactive_viewer(scene_dir: Path, dynamic_physics: bool = False) -> None:
