@@ -51,6 +51,7 @@ class Stage4Config:
     kabsch_ransac_thresh_m: float = 0.020
     kabsch_ransac_iters: int = 250
     opt_steps: int = 150
+    refine_steps: int = 100
     opt_lr: float = 0.005
     w_table: float = 50.0
     w_penetration: float = 25.0
@@ -72,6 +73,10 @@ class Stage5Config:
     contact_tolerance_mm: float = 5.
     max_grasp_gap_mm: float = 30.
     max_tip_penetration_mm: float = 20.
+    max_skeleton_depth_mm: float = 10.
+    max_deep_fraction: float = .05
+    max_anchor_jump_m: float = .065
+    max_wrist_correction_m: float = .075
 
 
 @dataclass

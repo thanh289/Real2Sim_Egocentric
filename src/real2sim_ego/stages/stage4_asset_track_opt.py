@@ -16,7 +16,8 @@ Combines:
 from __future__ import annotations
 
 import argparse
-from real2sim_ego.utils.interaction import classify, convex_distance
+from real2sim_ego.utils.interaction import classify
+from real2sim_ego.utils.grasp import surface, stabilize, refine
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -461,21 +462,7 @@ def optimize_hand_object_table_trajectories(
     )
     corners_local = signs * half_ext[None, :]  # (8, 3)
 
-    mesh_distance = convex_distance(collision_paths, device) if collision_paths else None
-
-    def sdf(local, inside_only=False):
-        if mesh_distance is not None:
-            return mesh_distance(local, inside_only)
-
-        if geom_kind == "ellipsoid":
-            # First-order signed distance near the ellipsoid surface.
-            k0 = (local / half_ext).norm(dim=-1)
-            k1 = (local / half_ext.square()).norm(dim=-1)
-            return (k0 - 1) * torch.where(k1 > 1e-5, k0 / k1.clamp_min(1e-5), half_ext.min())
-        q = local.abs() - half_ext
-        if geom_kind == "cylinder":
-            q = torch.stack((local[..., :2].norm(dim=-1) - half_ext[0], q[..., 2]), -1)
-        return q.relu().norm(dim=-1) + q.amax(dim=-1).clamp_max(0)
+    sdf = surface(geom_kind, col_half_extents, collision_paths, device)
 
     # Short occlusions within a grasp may hide the object mask. Never extend past release.
     import scipy.ndimage as ndi
@@ -542,7 +529,8 @@ def optimize_hand_object_table_trajectories(
             if h_val.any():
                 rel = h_pts[h_val] - p_obj[h_val][:, None, :]
                 local_pts = torch.einsum("tij,tkj->tki", R_obj[h_val].transpose(1, 2), rel)
-                loss_pen = loss_pen + torch.relu(-sdf(local_pts, True)).square().mean()
+                depths = torch.relu(-sdf(local_pts, True)).square()
+                loss_pen = loss_pen + depths.mean() + .2 * depths.amax(1).mean()
 
         # Surface contact and low slip in the object frame, independently for each hand.
         loss_contact = p_obj.new_zeros(())
@@ -724,7 +712,7 @@ def process_video_stage4(
     )
 
     obj_pos_opt = obj_pos_raw + d_obj
-    obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
+    raw_rot = obj_rot.copy()
     l_joints_opt = l_joints_raw + d_left[:, None, :]
     r_joints_opt = r_joints_raw + d_right[:, None, :]
 
@@ -734,7 +722,15 @@ def process_video_stage4(
     asset_dict["visual_half_extents"] = asset.visual_half_extents.tolist()
     asset_dict["collision_half_extents"] = asset.collision_half_extents.tolist()
 
+    obj_pos_opt, obj_rot = stabilize(obj_pos_opt, obj_rot, confidence, asset_dict, s2_meta["fps"])
+    obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
+    left_pre, right_pre = l_joints_opt, r_joints_opt
+    l_joints_opt = refine(left_pre, l_valid, confidence[:,0], obj_pos_opt, obj_rot,
+                          asset_dict, device, scfg.refine_steps)
+    r_joints_opt = refine(right_pre, r_valid, confidence[:,1], obj_pos_opt, obj_rot,
+                          asset_dict, device, scfg.refine_steps)
     s4_meta = dict(s2_meta)
+    s4_meta["refinement"] = "skeleton_p2"
     if "camera_quality" not in s4_meta and "camera_inliers" in s2_arrays:
         counts = s2_arrays["camera_inliers"][1:]
         s4_meta["camera_quality"] = dict(method=s2_meta.get("camera_method"),
@@ -747,6 +743,14 @@ def process_video_stage4(
     save_stage_npz(
         out_npz,
         arrays={
+            "left_joints_world_raw": l_joints_raw,
+            "right_joints_world_raw": r_joints_raw,
+            "left_joints_pre_refine": left_pre,
+            "right_joints_pre_refine": right_pre,
+            "hand_translation_delta": np.stack([d_left, d_right], axis=1),
+            "obj_pos_world_raw": obj_pos_raw,
+            "obj_rot_world_raw": raw_rot,
+            "object_translation_delta": obj_pos_opt-obj_pos_raw,
             "grasp_confidence": confidence,
             "obj_pos_world": obj_pos_opt.astype(np.float32),
             "obj_quat_wxyz": obj_quat_wxyz.astype(np.float32),

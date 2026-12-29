@@ -33,14 +33,7 @@ from real2sim_ego.utils.video import read_video_frames, write_mp4
 
 
 # 20 finger phalanges + 3 palm web bars = 23 bone capsules forming a crystal-clear 3D hand!
-MANO_BONE_PAIRS = [
-    (0, 1), (1, 2), (2, 3), (3, 4),          # Thumb
-    (0, 5), (5, 6), (6, 7), (7, 8),          # Index
-    (0, 9), (9, 10), (10, 11), (11, 12),     # Middle
-    (0, 13), (13, 14), (14, 15), (15, 16),   # Ring
-    (0, 17), (17, 18), (18, 19), (19, 20),   # Pinky
-    (5, 9), (9, 13), (13, 17),               # Palm knuckle bridge
-]
+from real2sim_ego.utils.grasp import BONES as MANO_BONE_PAIRS, PALM, walls
 FINGERTIP_SET = {4, 8, 12, 16, 20}
 
 
@@ -140,7 +133,14 @@ def generate_mujoco_mjcf_xml(
     mesh_assets_xml: List[str] = []
     obj_geoms_xml: List[str] = []
 
-    if geom_kind == "box":
+    if geom_kind == "open_box":
+        for index, (center, size) in enumerate(walls(col_h)):
+            xyz = " ".join(f"{v:.6f}" for v in center)
+            dims = " ".join(f"{v:.6f}" for v in size)
+            obj_geoms_xml.append(
+                f'      <geom name="wall_{index}" type="box" pos="{xyz}" size="{dims}" '
+                f'rgba="{rgb_str} 1" density="{density:.1f}" friction="0.9 0.005 0.0001"/>')
+    elif geom_kind == "box":
         obj_geoms_xml.append(
             f'      <geom name="obj_visual" type="box" size="{vis_h[0]:.4f} {vis_h[1]:.4f} {vis_h[2]:.4f}" '
             f'rgba="{rgb_str} 1.0" contype="0" conaffinity="0" group="1"/>'
@@ -200,14 +200,9 @@ def generate_mujoco_mjcf_xml(
     for side, bone_rgba, tip_rgba in hand_styles:
         for j in range(21):
             is_tip = j in FINGERTIP_SET
-            is_palm = j in {0, 5, 9, 13, 17}
             radius = 0.0075 if is_tip else (0.0105 if j == 0 else 0.0065)
             j_rgba = tip_rgba if (is_tip or j == 0) else bone_rgba
-            col_attrs = (
-                'contype="1" conaffinity="1" friction="1.1 0.01 0.0005"'
-                if (is_tip or is_palm)
-                else 'contype="0" conaffinity="0"'
-            )
+            col_attrs = 'contype="2" conaffinity="1" friction="1.1 0.01 0.0005"'
             hand_bodies_xml.append(
                 f'    <body name="{side}_joint_{j:02d}" mocap="true" pos="0 0 2.5">\n'
                 f'      <geom name="{side}_jgeom_{j:02d}" type="sphere" size="{radius:.4f}" rgba="{j_rgba}" {col_attrs}/>\n'
@@ -218,7 +213,7 @@ def generate_mujoco_mjcf_xml(
             hand_bodies_xml.append(
                 f'    <body name="{side}_bone_{b_idx:02d}" mocap="true" pos="0 0 2.5">\n'
                 f'      <geom name="{side}_bgeom_{b_idx:02d}" type="capsule" size="{b_rad:.4f} 0.0180" '
-                f'rgba="{bone_rgba}" contype="0" conaffinity="0"/>\n'
+                f'rgba="{bone_rgba}" contype="2" conaffinity="1"/>\n'
                 f'    </body>'
             )
 
@@ -520,14 +515,20 @@ def contact_quality(xml_path, arrays, meta, cfg):
     if not colliders or not hasattr(mujoco, "mj_geomDistance"):
         return quality, ["unavailable_collision_distance"]
     gaps = np.full(flags.shape, np.nan)
+    skeleton = np.full(flags.shape, np.nan)
+    groups = []
+    for side in ("left","right"):
+        groups.append([model.geom(f"{side}_jgeom_{k:02d}").id for k in range(21)] +
+                      [model.geom(f"{side}_bgeom_{k:02d}").id for k in range(len(MANO_BONE_PAIRS))])
+    quality["version"] = 2
     for t in range(len(flags)):
         set_mujoco_frame_state(model, data, arrays, t)
         for i, side in enumerate(("left","right")):
             if arrays[f"{side}_valid"][t]:
-                gaps[t,i] = 1000 * min(
-                    mujoco.mj_geomDistance(model, data, model.geom(f"{side}_jgeom_{tip:02d}").id,
-                                           g, 2., None)
-                    for tip in FINGERTIP_SET for g in colliders)
+                distances = [1000*min(mujoco.mj_geomDistance(model,data,node,g,2.,None)
+                                      for g in colliders) for node in groups[i]]
+                gaps[t,i] = min(distances[k] for k in FINGERTIP_SET)
+                skeleton[t,i] = min(distances)
     # For P1 evaluate unsupported lifts with the true geometry too, including
     # frames the confidence classifier has excluded from the grasp summary.
     z = arrays["obj_pos_world"][:,2]
@@ -540,12 +541,36 @@ def contact_quality(xml_path, arrays, meta, cfg):
     if not flags.any():
         reasons.append("no_supported_grasp")
     for i, side in enumerate(("left","right")):
-        active = flags[:,i] > 0
+        active = (flags[:,i] > 0) & np.isfinite(gaps[:,i])
         valid = np.isfinite(gaps[:,i])
         d = gaps[active & valid,i]
         all_d = gaps[valid,i]
         penetration = max(0., -float(all_d.min())) if len(all_d) else None
+        full = skeleton[active & valid,i]
+        local = (arrays[f"{side}_joints_world"][:,PALM].mean(1)-arrays["obj_pos_world"])
+        local = np.einsum("ti,tij->tj",local,arrays["obj_rot_world"])
+        jumps = np.linalg.norm(np.diff(local, axis=0),axis=1)
+        bad = np.flatnonzero(active[1:] & active[:-1] & (jumps > cfg.max_anchor_jump_m))+1
+        fraction = float(np.mean(full < -cfg.max_skeleton_depth_mm)) if len(full) else None
+        if fraction is not None and fraction > cfg.max_deep_fraction:
+            reasons.append(f"{side}_skeleton_penetration")
+        if len(bad):
+            reasons.append(f"{side}_anchor_jump")
+        pre = arrays.get(f"{side}_joints_pre_refine")
+        wrist_mm = None
+        if pre is not None and valid.any():
+            shift = arrays[f"{side}_joints_world"][valid,0] - pre[valid,0]
+            wrist_mm = float(1000*np.linalg.norm(shift,axis=1).max())
+            if wrist_mm > 1000*cfg.max_wrist_correction_m:
+                reasons.append(f"{side}_excess_wrist_correction")
         quality["contact"][side] = dict(
+            max_wrist_correction_mm=wrist_mm,
+            anchor_jump_frames=bad.tolist(),
+            skeleton_signed_mm=[round(float(x),2) if np.isfinite(x) else None for x in skeleton[:,i]],
+            max_skeleton_penetration_mm=max(0.,-float(full.min())) if len(full) else None,
+            deep_fraction=fraction,
+            clean_contact_ratio=float(np.mean((abs(d)<=cfg.contact_tolerance_mm) &
+                                              (full>=-cfg.max_skeleton_depth_mm))) if len(d) else None,
             grasp_frames=int(active.sum()), recovery_frames=int((flags[:,i]==1).sum()),
             median_gap_mm=float(np.median(d.clip(0))) if len(d) else None,
             p95_gap_mm=float(np.percentile(d.clip(0),95)) if len(d) else None,
@@ -621,7 +646,9 @@ def export_batch_stage5(
             (scene_dir / "quality_report.json").write_text(
                 json.dumps(quality, indent=2, allow_nan=False), encoding="utf-8")
             tqdm.write(f"[Quality] {vid_name}: " + str({
-                k: v["p95_gap_mm"] for k,v in quality["contact"].items()}) + " p95 gap mm")
+                k: {key: v[key] for key in ("p95_gap_mm", "deep_fraction", "clean_contact_ratio",
+                                             "anchor_jump_frames", "max_wrist_correction_mm")}
+                for k,v in quality["contact"].items()}))
         shutil.copy2(s4_npz, scene_dir / "trajectory.npz")
 
         if cfg.stage5_mujoco.render_preview_mp4:

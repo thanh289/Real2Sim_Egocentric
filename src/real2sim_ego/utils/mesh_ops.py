@@ -168,13 +168,14 @@ def build_tabletop_object_asset(
     )
 
     local_xy = (xy - center_xy[None, :]) @ rot_w_0[:2, :2]
-    poly = sgeom.MultiPoint(local_xy).convex_hull.buffer(0.0015)
+    hull = sgeom.MultiPoint(local_xy).convex_hull
+    poly = hull.buffer(0.0015)
     poly = poly.simplify(0.0012, preserve_topology=True)
 
     obb_area = max(1e-8, float(4.0 * half_xy[0] * half_xy[1]))
     poly_area = float(poly.area) if poly.area > 0 else obb_area
     poly_perim = float(poly.length) if poly.length > 0 else 1.0
-    fill_ratio = poly_area / obb_area
+    fill_ratio = hull.area / obb_area
     circularity = (4.0 * np.pi * poly_area) / (poly_perim ** 2 + 1e-12)
     aspect_xy = min(half_xy[0], half_xy[1]) / max(half_xy[0], half_xy[1], 1e-6)
     min_width_xy = float(2.0 * min(half_xy[0], half_xy[1]))
@@ -192,9 +193,12 @@ def build_tabletop_object_asset(
     rim = np.max(abs(local_xy / half_xy), axis=1) > .72
     hollow = (inner.sum() >= 12 and rim.sum() >= 12 and
               np.percentile(z_vals[rim],85) - np.median(z_vals[inner]) > .32*measured_h)
-    box_like = min_width_xy > .13 and (hollow or ellipse_error > .075) and fill_ratio >= .72
-    if (not box_like and ellipse_error < .12 and circularity >= cylinder_circularity_thresh
-            and aspect_xy >= 0.68 and measured_h >= 0.015):
+    # Use the unpadded hull. Padding small rounded fruit biases the box test.
+    rectangular = fill_ratio >= max(.90, box_fill_ratio_thresh) and ellipse_error > .10
+    open_container = min_width_xy > .13 and hollow and fill_ratio >= .67 and measured_h > .035
+    box_like = rectangular or open_container
+    if (not box_like and ellipse_error < .135 and circularity >= cylinder_circularity_thresh
+            and aspect_xy >= .78 and measured_h >= max(.015,.52*min_width_xy)):
         measured_h = max(measured_h, 0.75 * min_width_xy)
         collision_h = max(measured_h, float(min_collision_thickness_m))
         vis_half = np.array([half_xy[0], half_xy[1], 0.5 * measured_h], dtype=np.float64)
@@ -231,9 +235,9 @@ def build_tabletop_object_asset(
         )
 
     # Rectangular objects (cardboard box, keyboard, block, thin square lid) -> analytic box
-    if box_like or fill_ratio >= box_fill_ratio_thresh or poly.geom_type != "Polygon":
+    if box_like or poly.geom_type != "Polygon":
         return ObjectAssetSpec(
-            geom_kind="box",
+            geom_kind="open_box" if open_container else "box",
             center_world_0=center_w_0,
             rot_world_0=rot_w_0,
             visual_half_extents=vis_half,
