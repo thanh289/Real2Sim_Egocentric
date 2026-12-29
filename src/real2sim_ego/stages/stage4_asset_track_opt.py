@@ -275,6 +275,7 @@ def estimate_object_6dof_trajectory(
     right_valid: Optional[np.ndarray] = None,
     ransac_thresh_m: float = 0.020,
     ransac_iters: int = 250,
+    hand_contact=None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Solve `(T, 3)` object positions and `(T, 3, 3)` rotations in table world coordinates.
 
@@ -359,7 +360,13 @@ def estimate_object_6dof_trajectory(
         # Update or apply hand-grasp transport when object is hidden inside grasping fingers!
         best_hand_dist = 999.0
         nearest_side = None
-        for s_name in ("left", "right"):
+        for side_idx, s_name in enumerate(("left", "right")):
+            if hand_contact is not None:
+                nearby = hand_contact[max(0,t-3):min(T,t+4), side_idx]
+                if not nearby.any():
+                    if grasp_side == s_name:
+                        grasp_side = None
+                    continue
             pc = _pinch_center(s_name, t - 1)
             if pc is not None:
                 d = float(np.linalg.norm(pc - pos_traj[t - 1]))
@@ -413,6 +420,9 @@ def optimize_hand_object_table_trajectories(
     right_valid: np.ndarray,
     contact_flags: np.ndarray,
     cfg: PipelineConfig,
+    hand_contact=None,
+    geom_kind="box",
+    device=None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run ~150 steps of PyTorch Adam (~1-2s) to eliminate table penetration (`z < 0`),
     hand-object SDF penetration, and floating grasps while smoothing accelerations.
@@ -423,7 +433,7 @@ def optimize_hand_object_table_trajectories(
 
     scfg = cfg.stage4_asset_track_opt
     T = obj_pos_init.shape[0]
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
     p_obj0 = torch.tensor(obj_pos_init, dtype=torch.float32, device=device)
     R_obj = torch.tensor(obj_rot, dtype=torch.float32, device=device)
@@ -446,19 +456,30 @@ def optimize_hand_object_table_trajectories(
     )
     corners_local = signs * half_ext[None, :]  # (8, 3)
 
-    # Gate contact strictly to frames where a hand is ACTUALLY near (< 8.5 cm) the raw tracked object!
-    # Prevents departing hand after release (e.g. f=52..67) from dragging the placed object away.
-    near_hand = torch.zeros(T, dtype=torch.bool, device=device)
-    for h_j0, h_val in [(lj0, lv_valid), (rj0, rv_valid)]:
-        if h_val.any():
-            tips0 = h_j0[:, FINGERTIP_INDICES, :]
-            rel0 = tips0 - p_obj0[:, None, :]
-            loc0 = torch.einsum("tij,tkj->tki", R_obj.transpose(1, 2), rel0)
-            surf_d0 = torch.relu(loc0.abs() - half_ext[None, None, :]).norm(dim=-1).min(dim=-1).values
-            near_hand = near_hand | (h_val & (surf_d0 < 0.085))
+    def sdf(local):
+        if geom_kind == "ellipsoid":
+            # First-order signed distance near the ellipsoid surface.
+            k0 = (local / half_ext).norm(dim=-1)
+            k1 = (local / half_ext.square()).norm(dim=-1)
+            return (k0 - 1) * torch.where(k1 > 1e-5, k0 / k1.clamp_min(1e-5), half_ext.min())
+        q = local.abs() - half_ext
+        if geom_kind == "cylinder":
+            q = torch.stack((local[..., :2].norm(dim=-1) - half_ext[0], q[..., 2]), -1)
+        return q.relu().norm(dim=-1) + q.amax(dim=-1).clamp_max(0)
 
-    lifted = (p_obj0[:, 2] - p_obj0[0, 2]) > scfg.lift_height_thresh_m
-    active_contact = near_hand & (torch.tensor(contact_flags > 0, dtype=torch.bool, device=device) | lifted)
+    # Short occlusions within a grasp may hide the object mask. Never extend past release.
+    import scipy.ndimage as ndi
+    flags = np.repeat((contact_flags > 0)[:, None], 2, axis=1) if hand_contact is None else hand_contact > 0
+    grasps = []
+    for side, (j, valid) in enumerate(((lj0, lv_valid), (rj0, rv_valid))):
+        raw = (j[:, FINGERTIP_INDICES] - p_obj0[:, None]) @ R_obj
+        gap = sdf(raw).amin(dim=1)
+        seen = flags[:, side]
+        closed = ndi.binary_closing(seen, structure=np.ones(4)) | seen
+        active = torch.as_tensor(closed, device=device) & valid & (gap < (.14 if hand_contact is not None else .085))
+        if active.any():
+            pair = active[1:] & active[:-1]
+            grasps.append((side, active, pair if pair.any() else None))
 
     d_obj = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
     d_left = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
@@ -491,37 +512,19 @@ def optimize_hand_object_table_trajectories(
             if h_val.any():
                 rel = h_pts[h_val] - p_obj[h_val][:, None, :]
                 local_pts = torch.einsum("tij,tkj->tki", R_obj[h_val].transpose(1, 2), rel)
-                # Signed distance inside box: outside has max(q) > 0, inside has max(q) < 0
-                q = local_pts.abs() - half_ext[None, None, :]
-                pen_depth = torch.relu(-q.max(dim=-1).values)
-                loss_pen = loss_pen + pen_depth.pow(2).mean()
+                loss_pen = loss_pen + torch.relu(-sdf(local_pts)).square().mean()
 
-        # 3. Fingertip contact attraction during grasp / lifted frames
-        loss_contact = torch.tensor(0.0, device=device)
-        if active_contact.any():
-            tip_dists_per_side = []
-            for h_j, h_val in [(lj, lv_valid), (rj, rv_valid)]:
-                mask_c = active_contact & h_val
-                if mask_c.any():
-                    tips = h_j[mask_c][:, FINGERTIP_INDICES, :]  # (Tc, 5, 3)
-                    rel_t = tips - p_obj[mask_c][:, None, :]
-                    loc_t = torch.einsum("tij,tkj->tki", R_obj[mask_c].transpose(1, 2), rel_t)
-                    ext_dist = torch.relu(loc_t.abs() - half_ext[None, None, :]).norm(dim=-1)  # (Tc, 5)
-                    # Pull the 2 closest fingertips (e.g. thumb + index pinch) onto object surface
-                    closest2 = torch.topk(ext_dist, k=2, dim=-1, largest=False).values
-                    tip_dists_per_side.append((mask_c, closest2.pow(2).mean(dim=-1)))
-
-            if len(tip_dists_per_side) == 2:
-                # Only attract whichever hand is actually closer to the active object at each frame
-                both = active_contact & lv_valid & rv_valid
-                if both.any():
-                    l_tips = lj[both][:, FINGERTIP_INDICES, :] - p_obj[both][:, None, :]
-                    r_tips = rj[both][:, FINGERTIP_INDICES, :] - p_obj[both][:, None, :]
-                    l_d = l_tips.norm(dim=-1).min(dim=-1).values
-                    r_d = r_tips.norm(dim=-1).min(dim=-1).values
-                    loss_contact = torch.minimum(l_d, r_d).pow(2).mean()
-            elif len(tip_dists_per_side) == 1:
-                loss_contact = tip_dists_per_side[0][1].mean()
+        # Surface contact and low slip in the object frame, independently for each hand.
+        loss_contact = p_obj.new_zeros(())
+        for side, active, pair in grasps:
+            tips = (lj, rj)[side][:, FINGERTIP_INDICES]
+            local = (tips - p_obj[:, None]) @ R_obj
+            signed_gap = sdf(local[active]) - .0075
+            closest = signed_gap.abs().topk(2, largest=False).values
+            loss_contact = loss_contact + closest.square().mean() + signed_gap.neg().relu().square().mean()
+            if pair is not None:
+                slip = local[1:] - local[:-1]
+                loss_contact = loss_contact + .6 * slip[pair].square().mean()
 
         # 4. Temporal acceleration smoothness + visual observation prior
         loss_smooth = torch.tensor(0.0, device=device)
@@ -530,10 +533,10 @@ def optimize_hand_object_table_trajectories(
             loss_smooth = loss_smooth + acc_obj.pow(2).mean()
             if lv_valid.sum() >= 3:
                 acc_l = lj[:, 0][2:] - 2.0 * lj[:, 0][1:-1] + lj[:, 0][:-2]
-                loss_smooth = loss_smooth + acc_l.pow(2).mean()
+                loss_smooth = loss_smooth + (acc_l.square().mean(1) * (lv_valid[2:] & lv_valid[1:-1] & lv_valid[:-2])).mean()
             if rv_valid.sum() >= 3:
                 acc_r = rj[:, 0][2:] - 2.0 * rj[:, 0][1:-1] + rj[:, 0][:-2]
-                loss_smooth = loss_smooth + acc_r.pow(2).mean()
+                loss_smooth = loss_smooth + (acc_r.square().mean(1) * (rv_valid[2:] & rv_valid[1:-1] & rv_valid[:-2])).mean()
 
         # Keep object anchored strongly to its observed 3D trajectory; pull hand fingertips onto object
         loss_prior = 8.0 * d_obj.pow(2).mean() + d_left.pow(2).mean() + d_right.pow(2).mean()
@@ -565,7 +568,9 @@ def process_video_stage4(
     device: str,
 ) -> Dict[str, object]:
     s2_arrays, s2_meta = load_stage_npz(s2_path)
-    s3_arrays, _ = load_stage_npz(s3_path)
+    s3_arrays, s3_meta = load_stage_npz(s3_path)
+    if s2_meta.get("camera_method") != s3_meta.get("camera_method"):
+        raise ValueError("Stage 2/3 camera mismatch. Rerun NB3 on the new NB2 output.")
     W = int(s2_meta["width"])
     scfg = cfg.stage4_asset_track_opt
 
@@ -645,6 +650,7 @@ def process_video_stage4(
         right_valid=r_valid,
         ransac_thresh_m=scfg.kabsch_ransac_thresh_m,
         ransac_iters=scfg.kabsch_ransac_iters,
+        hand_contact=s2_arrays.get("hand_contact"),
     )
 
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
@@ -658,6 +664,9 @@ def process_video_stage4(
         right_verts_init=r_verts_raw,
         right_valid=r_valid,
         contact_flags=s2_arrays["contact_flags"],
+        hand_contact=s2_arrays.get("hand_contact"),
+        geom_kind=asset.geom_kind,
+        device=device,
         cfg=cfg,
     )
 
@@ -688,6 +697,10 @@ def process_video_stage4(
             "right_joints_world": r_joints_opt.astype(np.float32),
             "right_valid": r_valid.astype(np.uint8),
             "contact_flags": s2_arrays["contact_flags"].astype(np.uint8),
+            **({"T_world_from_cam": T_world_from_cam.astype(np.float32),
+                "intrinsics_px": intrinsics_px.astype(np.float32),
+                "image_hw": np.array(frames_rgb.shape[1:3]),
+                "hand_contact": s2_arrays["hand_contact"]} if s2_meta.get("camera_method") else {}),
             "T_world_from_cam_0": T_world_from_cam[0].astype(np.float32),
             "clean_obj_masks_packed": np.packbits(obj_masks, axis=-1),
         },

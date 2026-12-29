@@ -6,15 +6,13 @@ Key architectural pipeline (eliminating EgoHOS multi-object merging & idle-hand 
 2. Pass 2 (`MoGe-2` Metric 3D + RANSAC `z = 0` Table Plane): Computes metric pointmaps, stabilizes every
    frame `t` to the `z = 0` tabletop plane, and extracts Frame-0 3D elevation `pts_world_0` + per-frame
    height maps `z_world_maps` above the table, then unloads MoGe-2.
-3. Pass 3 (`discover_moved_object_prompt_frame0` + `SAM 2` Single Active Object): Finds the exact single
-   3D tabletop object at unoccluded Frame 0 that disappeared/moved after hand contact (ignoring touching
-   stationary neighbors, arm cast shadows, and objects touched by an idle resting hand), prompts SAM 2 at
-   Frame 0 with positive interior points + negative neighbor points, and tracks forward `0..T-1`.
+3. Rank frame-zero and interaction-frame SAM tracks with static-background PnP.
 """
 
 from __future__ import annotations
 
 import argparse
+from real2sim_ego.utils.ego_motion import camera_path, motion_seeds, rank_track
 import gc
 import shutil
 import tempfile
@@ -143,8 +141,10 @@ def run_sam2_single_object_from_frame0(
     prompt: Frame0ObjectPrompt,
     model_id: str,
     device: str,
+    anchor=0,
+    predictor=None,
 ) -> np.ndarray:
-    """Prompt SAM 2 at unoccluded Frame 0 with positive + negative clicks and track forward `0..T-1`."""
+    """Track from a proposal at its source frame in both temporal directions."""
     import torch
     from sam2.sam2_video_predictor import SAM2VideoPredictor  # type: ignore
 
@@ -164,7 +164,8 @@ def run_sam2_single_object_from_frame0(
     dev = torch.device(device)
     if dev.type == "cuda" and torch.cuda.is_available():
         torch.cuda.set_device(dev)
-    predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev).to(dev).eval()
+    if predictor is None:
+        predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev).to(dev).eval()
     amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
 
     try:
@@ -176,7 +177,7 @@ def run_sam2_single_object_from_frame0(
             # First prompt with pure points + negative neighbor clicks so SAM 2 splits touching fruits cleanly
             _, _, init_logits = predictor.add_new_points_or_box(
                 state,
-                frame_idx=0,
+                frame_idx=anchor,
                 obj_id=1,
                 points=pts_t,
                 labels=lbl_t,
@@ -197,19 +198,20 @@ def run_sam2_single_object_from_frame0(
                     box_t = torch.tensor(prompt.box_xyxy, dtype=torch.float32, device=dev)
                     predictor.add_new_points_or_box(
                         state,
-                        frame_idx=0,
+                        frame_idx=anchor,
                         obj_id=1,
                         points=pts_t,
                         labels=lbl_t,
                         box=box_t,
                     )
 
-            for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
-                state, start_frame_idx=0, reverse=False
-            ):
-                for i, oid in enumerate(obj_ids):
-                    if oid == 1:
-                        obj_masks[f_idx] = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
+            for reverse in ([False, True] if anchor else [False]):
+                for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
+                    state, start_frame_idx=anchor, reverse=reverse
+                ):
+                    for i, oid in enumerate(obj_ids):
+                        if oid == 1:
+                            obj_masks[f_idx] = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
     finally:
         del predictor
         _free_torch_vram()
@@ -450,21 +452,36 @@ def main() -> None:
                 table_inliers_0=geom["table_inliers_0"],
                 pts_world_0=pts_world_0,
                 z_world_maps=z_world_maps,
-                fallback_contact_mask=s1_arrays.get("contact_obj_mask"),
+                fallback_contact_mask=None,
             )
 
-            # 4. Prompt SAM 2 at Frame 0 with positive + negative clicks and track forward 0..T-1!
-            raw_obj_masks = run_sam2_single_object_from_frame0(
-                tmp_jpeg_dir=tmp_dir,
-                num_frames=T,
-                height=H,
-                width=W,
-                prompt=prompt,
-                model_id=cfg.stage2_geometry.sam2_model_id,
-                device=args.device,
-            )
-            # Ensure occluding hand pixels in front of the object are never labeled as object surface
-            obj_masks = raw_obj_masks & (~(left_masks | right_masks))
+            from sam2.sam2_video_predictor import SAM2VideoPredictor
+            camera_path(frames_rgb, left_masks | right_masks, geom)
+            proposals = [(0, prompt)]
+            for _, t, x, y in motion_seeds(frames_rgb, left_masks, right_masks, z_world_maps, geom):
+                proposals.append((t, Frame0ObjectPrompt(
+                    np.array([[x,y]], np.float32), np.empty((0,2), np.float32),
+                    None, prompt.candidate_mask_0, prompt.score_map_0)))
+            predictor = SAM2VideoPredictor.from_pretrained(
+                cfg.stage2_geometry.sam2_model_id, device=args.device).to(args.device).eval()
+            scores = []
+            best = -1.
+            try:
+                for anchor, candidate in proposals:
+                    raw = run_sam2_single_object_from_frame0(
+                        tmp_dir, T, H, W, candidate, cfg.stage2_geometry.sam2_model_id,
+                        args.device, anchor, predictor)
+                    masks = raw & ~(left_masks | right_masks)
+                    score, touches = rank_track(masks, left_masks, right_masks, geom)
+                    scores.append(round(score, 6))
+                    if score > best:
+                        best, obj_masks, hand_contact = score, masks, touches
+                        selected = len(scores)-1
+            finally:
+                del predictor
+                _free_torch_vram()
+            tqdm.write(f"[P0] {vid.name} scores={scores} selected={selected} "
+                       f"PnP={np.count_nonzero(geom['camera_inliers'])}/{T-1}")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -484,6 +501,8 @@ def main() -> None:
         contact_flags, instance_contact_t = compute_instance_contact_flags(obj_masks, left_masks, right_masks)
 
         geom_arrays = {
+            "camera_inliers": geom["camera_inliers"],
+            "hand_contact": hand_contact.astype(np.uint8),
             "depth_maps": geom["depth_maps"],
             "valid_depth_masks": np.packbits(valid_depth_masks, axis=-1),
             "intrinsics_px": geom["intrinsics_px"],
@@ -497,6 +516,11 @@ def main() -> None:
         }
 
         s2_meta = dict(s1_meta)
+        s2_meta["camera_method"] = "static_pnp_v1"
+        s2_meta["object_candidates"] = [
+            dict(frame=int(t), xy=p.pos_points_xy.tolist(), score=score)
+            for (t,p), score in zip(proposals, scores)]
+        s2_meta["selected_candidate"] = selected
         s2_meta["fps"] = eff_fps
         s2_meta["clean_asset_frame_idx"] = int(first_valid_obj_t)
         s2_meta["contact_frame_idx"] = int(instance_contact_t)

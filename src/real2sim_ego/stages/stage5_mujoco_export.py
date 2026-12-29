@@ -346,6 +346,17 @@ def _draw_mask_contours(
     return canvas
 
 
+def set_ego_camera(model, cam_id, arrays, t):
+    from scipy.spatial.transform import Rotation
+    pose = arrays["T_world_from_cam"][t]
+    K = arrays["intrinsics_px"][t]
+    h, w = arrays["image_hw"]
+    R = pose[:3,:3] @ np.diag([1., -1., -1.])
+    model.cam_pos[cam_id] = pose[:3,3]
+    model.cam_quat[cam_id] = np.roll(Rotation.from_matrix(R).as_quat(), 1)
+    model.cam_fovy[cam_id] = np.degrees(2*np.arctan(h/(2*K[1,1])))
+
+
 def render_headless_preview_mp4(
     xml_path: Path,
     s4_arrays: Dict[str, np.ndarray],
@@ -378,6 +389,8 @@ def render_headless_preview_mp4(
         T = s4_arrays["obj_pos_world"].shape[0]
         frames = []
         for t in range(T):
+            if "T_world_from_cam" in s4_arrays and cam_id >= 0:
+                set_ego_camera(model, cam_id, s4_arrays, t)
             set_mujoco_frame_state(model, data, s4_arrays, frame_idx=t, kinematic_object=True)
             renderer.update_scene(data, camera="ego_overview")
             sim_rgb = renderer.render().copy()
