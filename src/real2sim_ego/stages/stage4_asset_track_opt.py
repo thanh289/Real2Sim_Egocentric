@@ -8,7 +8,7 @@ Combines:
    solved per-frame with outlier-robust `kabsch_ransac_se3` + quaternion SLERP gap filling.
 3. Fast PyTorch (~150 Adam steps, ~1-2s/clip) joint Hand-Object-Table refinement enforcing:
    - Zero table penetration (`z >= 0` for all hand joints/vertices and object bottom corners).
-   - Zero hand-inside-object penetration (analytic local-frame box SDF).
+   - Zero hand-inside-object penetration (primitive or convex-component SDF).
    - Fingertip-to-surface contact attraction during active contact / object lift frames.
    - Second-order acceleration smoothness.
 """
@@ -16,6 +16,7 @@ Combines:
 from __future__ import annotations
 
 import argparse
+from real2sim_ego.utils.interaction import classify, convex_distance
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -422,6 +423,10 @@ def optimize_hand_object_table_trajectories(
     cfg: PipelineConfig,
     hand_contact=None,
     geom_kind="box",
+    confidence=None,
+    camera_poses=None,
+    intrinsics=None,
+    collision_paths=None,
     device=None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run ~150 steps of PyTorch Adam (~1-2s) to eliminate table penetration (`z < 0`),
@@ -456,7 +461,12 @@ def optimize_hand_object_table_trajectories(
     )
     corners_local = signs * half_ext[None, :]  # (8, 3)
 
-    def sdf(local):
+    mesh_distance = convex_distance(collision_paths, device) if collision_paths else None
+
+    def sdf(local, inside_only=False):
+        if mesh_distance is not None:
+            return mesh_distance(local, inside_only)
+
         if geom_kind == "ellipsoid":
             # First-order signed distance near the ellipsoid surface.
             k0 = (local / half_ext).norm(dim=-1)
@@ -477,13 +487,33 @@ def optimize_hand_object_table_trajectories(
         seen = flags[:, side]
         closed = ndi.binary_closing(seen, structure=np.ones(4)) | seen
         active = torch.as_tensor(closed, device=device) & valid & (gap < (.14 if hand_contact is not None else .085))
+        if confidence is not None:
+            # Only a supported image-space grasp can override the 14 cm fallback gate.
+            active = torch.as_tensor(confidence[:,side] > 0, device=device) & valid
         if active.any():
             pair = active[1:] & active[:-1]
-            grasps.append((side, active, pair if pair.any() else None))
+            weight = 1.
+            if confidence is not None:
+                level = torch.as_tensor(confidence[:,side],device=device)[active]
+                weight = torch.where(level == 2, 1., .65)
+            grasps.append((side, active, pair if pair.any() else None, weight))
 
     d_obj = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
     d_left = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
     d_right = torch.zeros((T, 3), dtype=torch.float32, device=device, requires_grad=True)
+
+    views = []
+    if camera_poses is not None:
+        pose = torch.as_tensor(camera_poses, device=device, dtype=torch.float32)
+        focal = torch.as_tensor(intrinsics, device=device, dtype=torch.float32).diagonal(dim1=1,dim2=2)[:,:2]
+        for joints, valid, delta in ((lj0,lv_valid,d_left),(rj0,rv_valid,d_right)):
+            if not valid.any():
+                continue
+            relative = joints[valid] - pose[valid,None,:3,3]
+            ray = torch.nn.functional.normalize(relative.mean(1),dim=1)
+            rotation = pose[valid,:3,:3]
+            original = relative @ rotation
+            views.append((delta,valid,ray,rotation,original,focal[valid]))
 
     opt = torch.optim.Adam([d_obj, d_left, d_right], lr=scfg.opt_lr)
 
@@ -506,22 +536,23 @@ def optimize_hand_object_table_trajectories(
             loss_table_hand = loss_table_hand + torch.relu(0.002 - rv[rv_valid][..., 2]).pow(2).mean()
         loss_table = loss_table_obj + loss_table_hand
 
-        # 2. Hand-Object local-box SDF anti-penetration loss
+        # 2. Hand-object collision SDF anti-penetration loss
         loss_pen = torch.tensor(0.0, device=device)
         for h_pts, h_val in [(torch.cat([lj, lv], dim=1), lv_valid), (torch.cat([rj, rv], dim=1), rv_valid)]:
             if h_val.any():
                 rel = h_pts[h_val] - p_obj[h_val][:, None, :]
                 local_pts = torch.einsum("tij,tkj->tki", R_obj[h_val].transpose(1, 2), rel)
-                loss_pen = loss_pen + torch.relu(-sdf(local_pts)).square().mean()
+                loss_pen = loss_pen + torch.relu(-sdf(local_pts, True)).square().mean()
 
         # Surface contact and low slip in the object frame, independently for each hand.
         loss_contact = p_obj.new_zeros(())
-        for side, active, pair in grasps:
+        for side, active, pair, weight in grasps:
             tips = (lj, rj)[side][:, FINGERTIP_INDICES]
             local = (tips - p_obj[:, None]) @ R_obj
             signed_gap = sdf(local[active]) - .0075
             closest = signed_gap.abs().topk(2, largest=False).values
-            loss_contact = loss_contact + closest.square().mean() + signed_gap.neg().relu().square().mean()
+            loss_contact = loss_contact + (closest.square().mean(1)*weight).mean()
+            loss_contact = loss_contact + 2 * signed_gap.neg().relu().square().amax(1).mean()
             if pair is not None:
                 slip = local[1:] - local[:-1]
                 loss_contact = loss_contact + .6 * slip[pair].square().mean()
@@ -539,7 +570,19 @@ def optimize_hand_object_table_trajectories(
                 loss_smooth = loss_smooth + (acc_r.square().mean(1) * (rv_valid[2:] & rv_valid[1:-1] & rv_valid[:-2])).mean()
 
         # Keep object anchored strongly to its observed 3D trajectory; pull hand fingertips onto object
-        loss_prior = 8.0 * d_obj.pow(2).mean() + d_left.pow(2).mean() + d_right.pow(2).mean()
+        loss_prior = 8.0 * d_obj.square().mean()
+        if camera_poses is None:
+            loss_prior = loss_prior + d_left.square().mean() + d_right.square().mean()
+        for delta, valid, ray, rotation, original, focal_px in views:
+            d = delta[valid]
+            along = (d*ray).sum(1,keepdim=True)*ray
+            loss_prior = loss_prior + .18*along.square().mean() + 3*(d-along).square().mean()
+            current = original + d[:,None,:] @ rotation
+            shift = current[...,:2]/current[...,2:].clamp_min(.05) - original[...,:2]/original[...,2:].clamp_min(.05)
+            # Penalize image drift in metres at the original hand depth.
+            pixels = shift * focal_px[:,None]
+            loss_prior = loss_prior + ((pixels / focal_px.mean(1)[:,None,None]) * original[...,2:]).square().mean()
+            loss_prior = loss_prior + torch.relu(.05-current[...,2]).square().mean()
 
         total_loss = (
             scfg.w_table * loss_table
@@ -653,7 +696,17 @@ def process_video_stage4(
         hand_contact=s2_arrays.get("hand_contact"),
     )
 
+    flags = s2_arrays.get("hand_contact")
+    if flags is None:
+        flags = np.repeat(s2_arrays["contact_flags"][:,None], 2, axis=1)
+    confidence = np.column_stack([
+        classify(j, valid, obj_pos_raw, obj_masks, flags[:,i].astype(bool), T_world_from_cam, intrinsics_px)
+        for i,(j,valid) in enumerate(((l_joints_raw,l_valid),(r_joints_raw,r_valid)))])
+    tqdm.write(f"[Grasp] {vid_path.stem} supported L/R={(confidence>0).sum(0).tolist()} "
+               f"depth recovery={(confidence==1).sum(0).tolist()}")
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
+        confidence=confidence, camera_poses=T_world_from_cam, intrinsics=intrinsics_px,
+        collision_paths=asset.collision_mesh_paths,
         obj_pos_init=obj_pos_raw,
         obj_rot=obj_rot,
         col_half_extents=asset.collision_half_extents,
@@ -682,12 +735,19 @@ def process_video_stage4(
     asset_dict["collision_half_extents"] = asset.collision_half_extents.tolist()
 
     s4_meta = dict(s2_meta)
+    if "camera_quality" not in s4_meta and "camera_inliers" in s2_arrays:
+        counts = s2_arrays["camera_inliers"][1:]
+        s4_meta["camera_quality"] = dict(method=s2_meta.get("camera_method"),
+            success_ratio=float(np.mean(counts > 0)) if counts.size else None,
+            median_error_px=None, median_inlier_ratio=None)
+    s4_meta["hand_alignment"] = s3_meta.get("hand_alignment", {})
     s4_meta["asset"] = asset_dict
     s4_meta["valid_pose_ratio"] = float(np.mean(pose_valid))
 
     save_stage_npz(
         out_npz,
         arrays={
+            "grasp_confidence": confidence,
             "obj_pos_world": obj_pos_opt.astype(np.float32),
             "obj_quat_wxyz": obj_quat_wxyz.astype(np.float32),
             "obj_rot_world": obj_rot.astype(np.float32),
@@ -700,7 +760,7 @@ def process_video_stage4(
             **({"T_world_from_cam": T_world_from_cam.astype(np.float32),
                 "intrinsics_px": intrinsics_px.astype(np.float32),
                 "image_hw": np.array(frames_rgb.shape[1:3]),
-                "hand_contact": s2_arrays["hand_contact"]} if s2_meta.get("camera_method") else {}),
+                "hand_contact": flags} if s2_meta.get("camera_method") else {}),
             "T_world_from_cam_0": T_world_from_cam[0].astype(np.float32),
             "clean_obj_masks_packed": np.packbits(obj_masks, axis=-1),
         },

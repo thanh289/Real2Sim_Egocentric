@@ -10,13 +10,16 @@ def lift(uv, depth, K, pose):
     return xyz @ pose[:3, :3].T + pose[:3, 3]
 
 
-def camera_path(frames, hands, geom):
+def camera_path(frames, hands, geom, table_poses=None):
     """Keep world landmarks across frames, replenish only on trusted views."""
     depth = geom["depth_maps"]
     K = np.median(geom["intrinsics_px"], axis=0).astype(np.float64)
     poses = geom["T_world_from_cam"].copy()
     h, w = frames.shape[1:3]
     counts = np.zeros(len(frames), np.int32)
+    errors = np.full(len(frames), np.nan)
+    ratios = np.zeros(len(frames))
+    key = 0
     uv = np.empty((0, 2), np.float32)
     xyz = np.empty((0, 3))
     for t, frame in enumerate(frames):
@@ -32,6 +35,7 @@ def camera_path(frames, hands, geom):
             keep = (st[:, 0] > 0) & (sb[:, 0] > 0) & (np.linalg.norm(rev-uv, axis=1) < 1.5)
             keep &= (x >= 1) & (x < w-1) & (y >= 1) & (y < h-1)
             keep &= blocked[y.clip(0,h-1), x.clip(0,w-1)] == 0
+            saved = uv, xyz
             uv, xyz = q[keep], xyz[keep]
             if len(uv) >= 12:
                 ok, r, p, ids = cv2.solvePnPRansac(
@@ -42,27 +46,53 @@ def camera_path(frames, hands, geom):
                     r, p = cv2.solvePnPRefineLM(xyz[idx], uv[idx], K, None, r, p)
                     R = cv2.Rodrigues(r)[0].T
                     center = -R @ p.ravel()
-                    if (np.linalg.norm(center-poses[t-1,:3,3]) < .22 and
+                    # Small pitch/roll and height prior only when the independent plane agrees.
+                    if table_poses is not None:
+                        table = table_poses[t]
+                        axis = np.cross(R @ table[2,:3], [0.,0.,1.])
+                        dz = float(table[2,3] - center[2])
+                        if (R @ table[2,:3])[2] > .996 and abs(dz) < .04:
+                            R = cv2.Rodrigues(.05 * axis)[0] @ R
+                            center[2] += .05 * dz
+                    pred = (xyz[idx]-center) @ R
+                    pixels = pred[:,:2]/pred[:,2:].clip(.01)*K.diagonal()[:2] + K[:2,2]
+                    error = np.median(np.linalg.norm(pixels-uv[idx],axis=1))
+                    if (error < 3.5 and np.linalg.norm(center-poses[key,:3,3]) < .22 and
                             np.trace(R.T @ poses[t-1,:3,:3]) > 2.75):
                         poses[t,:3,:3], poses[t,:3,3] = R, center
+                        ratios[t] = len(idx)/len(uv)
+                        errors[t] = error
                         uv, xyz = uv[idx], xyz[idx]
                         counts[t] = len(idx)
-        if len(uv) < 180 and (not t or counts[t] or len(uv) < 12):
+            if not counts[t]:
+                # Retry from the last trusted image, never triangulate from a frozen pose.
+                uv, xyz = saved
+                continue
+        if len(uv) < 180 and (not t or counts[t]):
             mask = allowed.astype(np.uint8)
             for pt in uv:
                 cv2.circle(mask, tuple(np.rint(pt).astype(int)), 10, 0, -1)
             new = cv2.goodFeaturesToTrack(gray, 450-len(uv), .008, 11, mask=mask)
             if new is not None:
                 pts = new[:, 0]
-                xyz = np.vstack((xyz, lift(pts, depth[t], K, poses[t])))
+                landmarks = lift(pts, depth[t], K, poses[t])
+                if table_poses is not None:
+                    near = abs(landmarks[:,2]) < .012
+                    origin = poses[t,:3,3]
+                    if origin[2] > .1:
+                        direction = landmarks[near]-origin
+                        landmarks[near] = origin + direction * (-origin[2]/direction[:,2:])
+                xyz = np.vstack((xyz, landmarks))
                 uv = np.vstack((uv, pts))
-        prev = gray
+        prev, key = gray, t
+    geom["camera_error_px"] = errors
+    geom["camera_ratio"] = ratios
     geom["camera_inliers"] = counts
     geom["T_world_from_cam"] = poses
     geom["intrinsics_px"][:] = K
 
 
-def motion_seeds(frames, left, right, heights, geom):
+def motion_seeds(frames, left, right, heights, geom, details=False):
     """Find moving regions next to each hand at their actual interaction frame."""
     T, h, w = heights.shape
     scale = .5
@@ -74,16 +104,16 @@ def motion_seeds(frames, left, right, heights, geom):
     poses = geom["T_world_from_cam"]
     K = geom["intrinsics_px"][0]
     for t in range(3, T-3, 3):
-        if not geom["camera_inliers"][t+1]:
+        if not (geom["camera_inliers"][t] and geom["camera_inliers"][t+1]):
             continue
         flow = cv2.calcOpticalFlowFarneback(gray[t], gray[t+1], None, .5, 4, 11, 4, 5, 1.2, 0)
         world = lift(uv, geom["depth_maps"][t], K, poses[t])
         nxt = (world - poses[t+1,:3,3]) @ poses[t+1,:3,:3]
         projected = nxt[:,:2] / nxt[:,2:].clip(.1) * K.diagonal()[:2] + K[:2,2]
         residual = np.linalg.norm(flow - ((projected-uv)*scale).reshape(flow.shape), axis=2)
-        masks = [m[t,::2,::2].astype(np.uint8) for m in (left, right)]
+        masks = [m[t,:2*size[1]:2,:2*size[0]:2].astype(np.uint8) for m in (left, right)]
         free = cv2.dilate(masks[0] | masks[1], np.ones((7,7),np.uint8)) == 0
-        z = heights[t,::2,::2]
+        z = heights[t,:2*size[1]:2,:2*size[0]:2]
         moving = free & (z > .009) & (z < .25) & (residual > 1.5)
         dist = cv2.distanceTransform(moving.astype(np.uint8), cv2.DIST_L2, 5)
         for side, hand in enumerate(masks):
@@ -93,14 +123,30 @@ def motion_seeds(frames, left, right, heights, geom):
             score = dist * residual.clip(0,22) * np.exp(-near/21) * (near < 45)
             y, x = np.unravel_index(score.argmax(), score.shape)
             if score[y,x] > 6:
-                candidates[side].append((float(score[y,x]), t, 2*x, 2*y))
+                item = (float(score[y,x]), t, 2*x, 2*y)
+                if details:
+                    _, labels = cv2.connectedComponents(moving.astype(np.uint8))
+                    yy_c, xx_c = np.where(labels == labels[y,x])
+                    pad = max(10, int(.4*max(np.ptp(xx_c), np.ptp(yy_c))))
+                    box = [max(0,2*xx_c.min()-pad), max(0,2*yy_c.min()-pad),
+                           min(w-1,2*xx_c.max()+pad), min(h-1,2*yy_c.max()+pad)]
+                    negative = []
+                    for region in [*masks, free & (z > .015) & (residual < .8)]:
+                        interior = cv2.distanceTransform(region.astype(np.uint8),cv2.DIST_L2,5)
+                        distance = np.hypot(xx-x, yy-y)
+                        quality = np.minimum(interior,6) * np.exp(-distance/25) * (distance > 6)
+                        ny,nx = np.unravel_index(quality.argmax(), quality.shape)
+                        if interior[ny,nx] >= 3 and distance[ny,nx] < 55:
+                            negative.append([2*nx,2*ny])
+                    item += (box, negative, (2*yy_c, 2*xx_c))
+                candidates[side].append(item)
     for group in candidates:
         if group:
-            best = max(group)
+            best = max(group, key=lambda c:c[0])
             yield best
             other = [c for c in group if abs(c[1]-best[1]) >= 12]
             if other:
-                yield max(other)
+                yield max(other, key=lambda c:c[0])
 
 
 def rank_track(masks, left, right, geom):

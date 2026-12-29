@@ -181,7 +181,20 @@ def build_tabletop_object_asset(
 
     # Round 3D objects (oranges, apples, bell peppers): if not genuinely paper-thin (< 1.5 cm),
     # compensate for monocular top-down depth flattening and model as a smooth 3D ellipsoid!
-    if circularity >= cylinder_circularity_thresh and aspect_xy >= 0.68 and measured_h >= 0.015:
+    # Sample the boundary by arc length, not by convex-hull vertex density.
+    perimeter = poly.exterior if poly.geom_type == "Polygon" else None
+    ellipse_error = np.inf
+    if perimeter is not None:
+        boundary = np.array([perimeter.interpolate(i/64, normalized=True).coords[0] for i in range(64)])
+        ellipse_error = np.percentile(abs(np.linalg.norm(boundary / (half_xy + .0015), axis=1) - 1), 90)
+    # Broad, hollow footprints with straight rims are poorly modelled as round fruit.
+    inner = np.max(abs(local_xy / half_xy), axis=1) < .45
+    rim = np.max(abs(local_xy / half_xy), axis=1) > .72
+    hollow = (inner.sum() >= 12 and rim.sum() >= 12 and
+              np.percentile(z_vals[rim],85) - np.median(z_vals[inner]) > .32*measured_h)
+    box_like = min_width_xy > .13 and (hollow or ellipse_error > .075) and fill_ratio >= .72
+    if (not box_like and ellipse_error < .12 and circularity >= cylinder_circularity_thresh
+            and aspect_xy >= 0.68 and measured_h >= 0.015):
         measured_h = max(measured_h, 0.75 * min_width_xy)
         collision_h = max(measured_h, float(min_collision_thickness_m))
         vis_half = np.array([half_xy[0], half_xy[1], 0.5 * measured_h], dtype=np.float64)
@@ -203,7 +216,7 @@ def build_tabletop_object_asset(
     center_w_0 = np.array([center_xy[0], center_xy[1], z_bottom + col_half[2]], dtype=np.float64)
 
     # Thin circular discs (< 1.5 cm, e.g. round lid, coaster) -> cylinder
-    if circularity >= cylinder_circularity_thresh and aspect_xy >= 0.78:
+    if measured_h < .015 and not box_like and circularity >= cylinder_circularity_thresh and aspect_xy >= 0.78:
         radius = float(0.5 * (half_xy[0] + half_xy[1]))
         vis_half = np.array([radius, radius, 0.5 * measured_h], dtype=np.float64)
         col_half = np.array([radius, radius, 0.5 * collision_h], dtype=np.float64)
@@ -218,7 +231,7 @@ def build_tabletop_object_asset(
         )
 
     # Rectangular objects (cardboard box, keyboard, block, thin square lid) -> analytic box
-    if fill_ratio >= box_fill_ratio_thresh or poly.geom_type != "Polygon":
+    if box_like or fill_ratio >= box_fill_ratio_thresh or poly.geom_type != "Polygon":
         return ObjectAssetSpec(
             geom_kind="box",
             center_world_0=center_w_0,

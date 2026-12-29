@@ -57,3 +57,7 @@ stage5_mujoco:
   max_frame_jump_m: 0.15            # Reject if object center jumps > 15 cm in a single frame
   max_floating_hand_dist_m: 0.05    # Reject if object lifted > 2 cm while closest hand > 5 cm away
   min_valid_pose_ratio: 0.70        # Require >= 70% valid tracked frames
+  # Per-hand collision distances, measured in MuJoCo on the exported trajectory
+  contact_tolerance_mm: 5.0
+  max_grasp_gap_mm: 30.0     # 95th percentile during supported grasp
+  max_tip_penetration_mm: 20.0

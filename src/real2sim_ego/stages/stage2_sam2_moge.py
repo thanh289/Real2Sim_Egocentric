@@ -456,12 +456,17 @@ def main() -> None:
             )
 
             from sam2.sam2_video_predictor import SAM2VideoPredictor
-            camera_path(frames_rgb, left_masks | right_masks, geom)
+            plane_poses = geom["T_world_from_cam"].copy()
+            camera_path(frames_rgb, left_masks | right_masks, geom, plane_poses)
             proposals = [(0, prompt)]
-            for _, t, x, y in motion_seeds(frames_rgb, left_masks, right_masks, z_world_maps, geom):
+            for _, t, x, y, box, neg, pixels in motion_seeds(
+                    frames_rgb, left_masks, right_masks, z_world_maps, geom, details=True):
+                component = np.zeros((H,W), np.uint8)
+                component[pixels] = 1
+                component = cv2.dilate(component, np.ones((3,3),np.uint8))
                 proposals.append((t, Frame0ObjectPrompt(
-                    np.array([[x,y]], np.float32), np.empty((0,2), np.float32),
-                    None, prompt.candidate_mask_0, prompt.score_map_0)))
+                    np.array([[x,y]], np.float32), np.asarray(neg, np.float32).reshape(-1,2),
+                    np.array(box,np.float32), component.astype(bool), component.astype(np.float32))))
             predictor = SAM2VideoPredictor.from_pretrained(
                 cfg.stage2_geometry.sam2_model_id, device=args.device).to(args.device).eval()
             scores = []
@@ -480,6 +485,21 @@ def main() -> None:
             finally:
                 del predictor
                 _free_torch_vram()
+            refined = dict(geom)
+            camera_path(frames_rgb, left_masks | right_masks | obj_masks, refined, plane_poses)
+            # A large occluder may leave too few static landmarks. Keep the more complete path.
+            improved = np.count_nonzero(refined["camera_inliers"]) >= np.count_nonzero(geom["camera_inliers"])
+            if improved and np.any(geom["camera_inliers"]):
+                prev_err = np.nanmedian(geom["camera_error_px"])
+                improved = np.nanmedian(refined["camera_error_px"]) <= prev_err + .5
+            if improved:
+                geom = refined
+            ok = geom["camera_inliers"] > 0
+            camera_quality = dict(method="static_pnp_v2", second_pass=bool(improved),
+                success_ratio=float(ok.sum()/max(1,T-1)),
+                median_error_px=float(np.median(geom["camera_error_px"][ok])) if ok.any() else None,
+                median_inlier_ratio=float(np.median(geom["camera_ratio"][ok])) if ok.any() else None)
+            tqdm.write(f"[Camera] {vid.stem}: {camera_quality}")
             tqdm.write(f"[P0] {vid.name} scores={scores} selected={selected} "
                        f"PnP={np.count_nonzero(geom['camera_inliers'])}/{T-1}")
         finally:
@@ -502,6 +522,8 @@ def main() -> None:
 
         geom_arrays = {
             "camera_inliers": geom["camera_inliers"],
+            "camera_error_px": geom["camera_error_px"],
+            "camera_ratio": geom["camera_ratio"],
             "hand_contact": hand_contact.astype(np.uint8),
             "depth_maps": geom["depth_maps"],
             "valid_depth_masks": np.packbits(valid_depth_masks, axis=-1),
@@ -516,9 +538,11 @@ def main() -> None:
         }
 
         s2_meta = dict(s1_meta)
-        s2_meta["camera_method"] = "static_pnp_v1"
+        s2_meta["camera_method"] = "static_pnp_v2"
+        s2_meta["camera_quality"] = camera_quality
         s2_meta["object_candidates"] = [
-            dict(frame=int(t), xy=p.pos_points_xy.tolist(), score=score)
+            dict(frame=int(t), xy=p.pos_points_xy.tolist(), score=score,
+                 negative=p.neg_points_xy.tolist(), box=p.box_xyxy.tolist() if p.box_xyxy is not None else None)
             for (t,p), score in zip(proposals, scores)]
         s2_meta["selected_candidate"] = selected
         s2_meta["fps"] = eff_fps

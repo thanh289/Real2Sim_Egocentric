@@ -15,6 +15,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import tempfile
 import json
 import os
 import shutil
@@ -92,7 +93,7 @@ def evaluate_auto_filter(
             reasons.append(f"excessive_frame_jump({max_jump:.3f}m>{fcfg.max_frame_jump_m:.3f}m)")
 
     lifted_frames = np.where((obj_pos[:, 2] - obj_pos[0, 2]) > 0.025)[0]
-    if lifted_frames.size > 0:
+    if lifted_frames.size > 0 and "grasp_confidence" not in s4_arrays:
         lj = s4_arrays["left_joints_world"]
         rj = s4_arrays["right_joints_world"]
 
@@ -503,6 +504,62 @@ def launch_interactive_viewer(scene_dir: Path, dynamic_physics: bool = False) ->
                 time.sleep(sleep_s)
 
 
+def contact_quality(xml_path, arrays, meta, cfg):
+    """Check the actual exported contact geometry, independently of the optimizer."""
+    import mujoco
+    model = mujoco.MjModel.from_xml_path(str(xml_path))
+    data = mujoco.MjData(model)
+    body = model.body("active_object").id
+    colliders = [int(i) for i in np.flatnonzero(model.geom_bodyid == body)
+                 if model.geom_contype[i] or model.geom_conaffinity[i]]
+    flags = arrays["grasp_confidence"]
+    quality = dict(tolerance_mm=cfg.contact_tolerance_mm, video=meta.get("video_name",xml_path.parent.name), geometry=meta["asset"]["geom_kind"],
+                   camera=meta.get("camera_quality", {"method": meta.get("camera_method")}),
+                   hand_alignment=meta.get("hand_alignment", {}), contact={})
+    reasons = []
+    if not colliders or not hasattr(mujoco, "mj_geomDistance"):
+        return quality, ["unavailable_collision_distance"]
+    gaps = np.full(flags.shape, np.nan)
+    for t in range(len(flags)):
+        set_mujoco_frame_state(model, data, arrays, t)
+        for i, side in enumerate(("left","right")):
+            if arrays[f"{side}_valid"][t]:
+                gaps[t,i] = 1000 * min(
+                    mujoco.mj_geomDistance(model, data, model.geom(f"{side}_jgeom_{tip:02d}").id,
+                                           g, 2., None)
+                    for tip in FINGERTIP_SET for g in colliders)
+    # For P1 evaluate unsupported lifts with the true geometry too, including
+    # frames the confidence classifier has excluded from the grasp summary.
+    z = arrays["obj_pos_world"][:,2]
+    lifted = z > z[0]+.025
+    nearest = np.where(np.isfinite(gaps), gaps, 2000.).min(axis=1)
+    quality["lifted_frames"] = int(lifted.sum())
+    quality["unsupported_lift_frames"] = int((lifted & (nearest > 1000*cfg.max_floating_hand_dist_m)).sum())
+    if lifted.any() and np.median(nearest[lifted]) > 1000*cfg.max_floating_hand_dist_m:
+        reasons.append("floating_object_without_hand")
+    if not flags.any():
+        reasons.append("no_supported_grasp")
+    for i, side in enumerate(("left","right")):
+        active = flags[:,i] > 0
+        valid = np.isfinite(gaps[:,i])
+        d = gaps[active & valid,i]
+        all_d = gaps[valid,i]
+        penetration = max(0., -float(all_d.min())) if len(all_d) else None
+        quality["contact"][side] = dict(
+            grasp_frames=int(active.sum()), recovery_frames=int((flags[:,i]==1).sum()),
+            median_gap_mm=float(np.median(d.clip(0))) if len(d) else None,
+            p95_gap_mm=float(np.percentile(d.clip(0),95)) if len(d) else None,
+            max_penetration_mm=penetration,
+            contact_success_ratio=float(np.mean(abs(d)<=cfg.contact_tolerance_mm)) if len(d) else None,
+            signed_min_mm=[round(float(x),2) if np.isfinite(x) else None for x in gaps[:,i]],
+            confidence=flags[:,i].tolist())
+        if len(d) >= 3 and np.percentile(d,95) > cfg.max_grasp_gap_mm:
+            reasons.append(f"{side}_large_grasp_gap")
+        if penetration is not None and penetration > cfg.max_tip_penetration_mm:
+            reasons.append(f"{side}_tip_penetration")
+    return quality, reasons
+
+
 def export_batch_stage5(
     stage4_dir: Path,
     out_dir: Path,
@@ -519,6 +576,25 @@ def export_batch_stage5(
         vid_name = str(meta.get("video_name", s4_npz.stem))
 
         accepted, reasons = evaluate_auto_filter(arrays, meta, cfg)
+        quality = None
+        if "grasp_confidence" in arrays:
+            with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+                scene_dir = Path(tmp)
+                xml_str = generate_mujoco_mjcf_xml(
+                    model_name=f"real2sim_{vid_name}",
+                    asset_meta=meta["asset"],
+                    init_obj_pos=arrays["obj_pos_world"][0],
+                    init_obj_quat_wxyz=arrays["obj_quat_wxyz"][0],
+                    scene_mesh_dir=scene_dir / "meshes",
+                    density=cfg.stage4_asset_track_opt.default_density_kg_m3,
+                    timestep=cfg.stage5_mujoco.timestep_s,
+                )
+                xml_path = scene_dir / "scene.xml"
+                xml_path.write_text(xml_str, encoding="utf-8")
+                quality, failures = contact_quality(xml_path, arrays, meta, cfg.stage5_mujoco)
+                reasons.extend(failures)
+                accepted = not reasons
+
         if accepted:
             scene_dir = out_dir / vid_name
             report["accepted"].append(vid_name)
@@ -540,6 +616,12 @@ def export_batch_stage5(
         )
         xml_path = scene_dir / "scene.xml"
         xml_path.write_text(xml_str, encoding="utf-8")
+        if quality is not None:
+            quality.update(accepted=accepted, reasons=reasons)
+            (scene_dir / "quality_report.json").write_text(
+                json.dumps(quality, indent=2, allow_nan=False), encoding="utf-8")
+            tqdm.write(f"[Quality] {vid_name}: " + str({
+                k: v["p95_gap_mm"] for k,v in quality["contact"].items()}) + " p95 gap mm")
         shutil.copy2(s4_npz, scene_dir / "trajectory.npz")
 
         if cfg.stage5_mujoco.render_preview_mp4:

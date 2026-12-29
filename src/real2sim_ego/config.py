@@ -69,6 +69,9 @@ class Stage5Config:
     max_frame_jump_m: float = 0.15
     max_floating_hand_dist_m: float = 0.05
     min_valid_pose_ratio: float = 0.70
+    contact_tolerance_mm: float = 5.
+    max_grasp_gap_mm: float = 30.
+    max_tip_penetration_mm: float = 20.
 
 
 @dataclass

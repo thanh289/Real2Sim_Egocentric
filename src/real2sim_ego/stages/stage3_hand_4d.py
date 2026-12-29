@@ -4,7 +4,7 @@ Prevents the 'Two World Coordinate Systems Clash' (`HaWoR` DROID-SLAM world vs. 
 - Extracts temporally smooth, motion-infilled camera-space MANO hand meshes & 21 joints from HaWoR
   (passing MoGe-2's metric focal length `--img_focal` so perspective projection matches!).
 - Anchors camera-space hand depth along camera rays to MoGe-2's metric depth inside the eroded SAM 2
-  hand mask using a temporally smooth scale factor, then transforms into `T_world_from_cam[t]` so
+  hand mask using a filtered rigid translation, then transforms into `T_world_from_cam[t]` so
   hands sit cleanly on the `z = 0` table plane!
 """
 
@@ -35,74 +35,7 @@ from real2sim_ego.utils.geometry3d import transform_points
 from real2sim_ego.utils.video import list_videos, read_video_frames, write_mp4
 
 
-def align_cam_hand_to_moge_table(
-    verts_cam: np.ndarray,
-    joints_cam: np.ndarray,
-    valid_frames: np.ndarray,
-    hand_masks_2d: np.ndarray,
-    depth_maps_m: np.ndarray,
-    valid_depth_masks: np.ndarray,
-    T_world_from_cam: np.ndarray,
-    smooth_window: int = 9,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Scale camera-space hand ray depth to match MoGe-2 metric depth and map to `z = 0` table world.
-
-    Args:
-        verts_cam: `(T, 778, 3)` float32 in OpenCV camera coords.
-        joints_cam: `(T, 21, 3)` float32 in OpenCV camera coords.
-        valid_frames: `(T,)` bool indicating detected/infilled frames.
-        hand_masks_2d: `(T, H, W)` bool SAM 2 mask for this hand.
-        depth_maps_m: `(T, H, W)` float32 MoGe-2 metric Z depth.
-        valid_depth_masks: `(T, H, W)` bool.
-        T_world_from_cam: `(T, 4, 4)` float32 table-anchored SE(3) transforms.
-    """
-    T = verts_cam.shape[0]
-    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    raw_ratios = np.full(T, np.nan, dtype=np.float64)
-
-    for t in range(T):
-        if not valid_frames[t]:
-            continue
-        # Erode 2D hand mask to sample reliable dorsal/palm depth away from silhouette edges
-        eroded = cv2.erode(hand_masks_2d[t].astype(np.uint8), erode_kernel, iterations=1) > 0
-        usable = eroded & valid_depth_masks[t] & (depth_maps_m[t] > 0.10)
-        if np.count_nonzero(usable) < 30:
-            continue
-        z_moge = float(np.median(depth_maps_m[t][usable]))
-        # Compare against visible front-half surface vertices of the predicted MANO mesh
-        z_hand_pred = float(np.percentile(verts_cam[t, :, 2], 35))
-        if z_hand_pred > 0.05:
-            ratio = z_moge / z_hand_pred
-            if 0.4 <= ratio <= 2.5:
-                raw_ratios[t] = ratio
-
-    # Interpolate & smooth ray-depth scale ratio across the entire clip so occlusion frames never jump
-    finite_idx = np.where(np.isfinite(raw_ratios))[0]
-    if finite_idx.size == 0:
-        smooth_ratios = np.ones(T, dtype=np.float64)
-    elif finite_idx.size < 5:
-        med = float(np.median(raw_ratios[finite_idx]))
-        smooth_ratios = np.full(T, med, dtype=np.float64)
-    else:
-        interp = np.interp(np.arange(T), finite_idx, raw_ratios[finite_idx])
-        win = min(smooth_window, T if T % 2 == 1 else T - 1)
-        if win >= 5:
-            smooth_ratios = savgol_filter(interp, window_length=win, polyorder=2)
-        else:
-            smooth_ratios = interp
-
-    verts_world = np.zeros_like(verts_cam, dtype=np.float32)
-    joints_world = np.zeros_like(joints_cam, dtype=np.float32)
-    for t in range(T):
-        if not valid_frames[t]:
-            continue
-        s = float(smooth_ratios[t])
-        v_c = verts_cam[t].astype(np.float64) * s
-        j_c = joints_cam[t].astype(np.float64) * s
-        verts_world[t] = transform_points(T_world_from_cam[t], v_c).astype(np.float32)
-        joints_world[t] = transform_points(T_world_from_cam[t], j_c).astype(np.float32)
-
-    return verts_world, joints_world
+from real2sim_ego.utils.hand_depth import align_cam_hand_to_moge_table, hand_summary
 
 
 _HAWOR_CAPTURED_FRAMES: list = []
@@ -643,6 +576,7 @@ def main() -> None:
                 device=args.device,
             )
 
+        diagnostics = {"left": {}, "right": {}}
         l_verts_w, l_joints_w = align_cam_hand_to_moge_table(
             hand_cam["left_verts_cam"],
             hand_cam["left_joints_cam"],
@@ -651,6 +585,9 @@ def main() -> None:
             depth_maps,
             valid_depth,
             T_world_from_cam,
+            intrinsics_px=s2_arrays["intrinsics_px"],
+            faces=hand_cam.get("faces_left"),
+            diagnostics=diagnostics["left"],
         )
         r_verts_w, r_joints_w = align_cam_hand_to_moge_table(
             hand_cam["right_verts_cam"],
@@ -660,9 +597,18 @@ def main() -> None:
             depth_maps,
             valid_depth,
             T_world_from_cam,
+            intrinsics_px=s2_arrays["intrinsics_px"],
+            faces=hand_cam.get("faces_right"),
+            diagnostics=diagnostics["right"],
         )
 
         s3_meta = dict(s2_meta)
+        s3_meta["hand_alignment"] = {}
+        s3_meta["depth_columns"] = ["overlap", "arm_z_m", "mano_region_z_m", "mad_m", "shift_z_m", "shift_px"]
+        for side, joints in (("left",l_joints_w), ("right",r_joints_w)):
+            info = hand_summary(diagnostics[side], joints, hand_cam[f"{side}_valid"])
+            s3_meta["hand_alignment"][side] = info
+            tqdm.write(f"[HandDepth] {vid.stem} {side}: {info}")
         s3_meta["hand_backend"] = backend
         s3_meta["left_valid_frames"] = int(np.count_nonzero(hand_cam["left_valid"]))
         s3_meta["right_valid_frames"] = int(np.count_nonzero(hand_cam["right_valid"]))
@@ -670,6 +616,8 @@ def main() -> None:
         save_stage_npz(
             out_npz,
             arrays={
+                "left_depth_stats": diagnostics["left"]["samples"],
+                "right_depth_stats": diagnostics["right"]["samples"],
                 "left_verts_world": l_verts_w.astype(np.float16),
                 "left_joints_world": l_joints_w.astype(np.float32),
                 "left_valid": hand_cam["left_valid"].astype(np.uint8),
