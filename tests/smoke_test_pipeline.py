@@ -18,6 +18,7 @@ from real2sim_ego.config import load_config
 from real2sim_ego.io_schema import save_stage_npz
 from real2sim_ego.stages.stage4_asset_track_opt import optimize_hand_object_table_trajectories
 from real2sim_ego.stages.stage5_mujoco_export import export_batch_stage5
+from real2sim_ego.utils.active_object_prompt import discover_moved_object_prompt_frame0
 from real2sim_ego.utils.geometry3d import (
     fit_table_plane_ransac,
     kabsch_ransac_se3,
@@ -214,12 +215,70 @@ def test_anti_penetration_and_mujoco_export(tmp_dir: Path) -> None:
         print("[INFO] `mujoco` package not installed in current Python; XML syntax verified structurally.")
 
 
+def test_active_object_prompt_splits_touching_pile() -> None:
+    """Verify `discover_moved_object_prompt_frame0` selects ONLY the moved object (even brown-on-brown!)
+    and puts negative points on adjacent stationary objects touched by an idle hand.
+    """
+    T, H, W = 18, 240, 320
+    # Warm brown wooden table background
+    frames = np.full((T, H, W, 3), [195, 145, 98], dtype=np.uint8)
+    rng = np.random.default_rng(42)
+    frames = np.clip(frames.astype(np.int16) + rng.integers(-4, 5, size=frames.shape), 0, 255).astype(np.uint8)
+
+    left_masks = np.zeros((T, H, W), dtype=bool)
+    right_masks = np.zeros((T, H, W), dtype=bool)
+    table_inliers_0 = np.ones((H, W), dtype=np.uint8)
+    table_inliers_0[:50, :] = 0
+    table_inliers_0[210:, :] = 0
+    pts_world_0 = np.zeros((H, W, 3), dtype=np.float32)
+    z_world_maps = np.zeros((T, H, W), dtype=np.float32)
+
+    # Stationary yellow corn pile at (110..155, 110..145) + idle left hand resting right against it!
+    frames[:, 110:145, 110:155] = [240, 195, 25]
+    table_inliers_0[110:145, 110:155] = 0
+    pts_world_0[110:145, 110:155, 2] = 0.045
+    z_world_maps[:, 110:145, 110:155] = 0.045
+    left_masks[:, 140:239, 95:130] = True  # Idle hand resting next to corn across whole clip
+
+    # Active target object RIGHT NEXT TO (touching!) the corn at (156..196, 112..148) — brown box on brown wood!
+    for t in range(T):
+        if t < 6:
+            ox0, oy0 = 156, 112
+        else:
+            # Right hand picks it up at t=4..6 and moves it to far right (240..280, 130..166)
+            ox0, oy0 = 240, 130
+        frames[t, oy0 : oy0 + 36, ox0 : ox0 + 40] = [188, 138, 92]  # Nearly identical brown to wooden table!
+        z_world_maps[t, oy0 : oy0 + 36, ox0 : ox0 + 40] = 0.060
+        if 3 <= t <= 6:
+            right_masks[t, 125:239, 160:198] = True
+        else:
+            right_masks[t, 145:239, 245:282] = True
+
+    table_inliers_0[112:148, 156:196] = 0
+    pts_world_0[112:148, 156:196, 2] = 0.060
+
+    prompt = discover_moved_object_prompt_frame0(
+        frames_rgb=frames,
+        left_hand_masks=left_masks,
+        right_hand_masks=right_masks,
+        table_inliers_0=table_inliers_0,
+        pts_world_0=pts_world_0,
+        z_world_maps=z_world_maps,
+    )
+    px, py = prompt.pos_points_xy[0]
+    assert 156 <= px <= 196 and 112 <= py <= 148, f"Expected prompt inside moved object [156..196, 112..148], got ({px}, {py})"
+    has_neg_on_corn = any(110 <= nx <= 155 and 110 <= ny <= 145 for nx, ny in prompt.neg_points_xy)
+    assert has_neg_on_corn, f"Expected negative click on touching stationary corn, got neg={prompt.neg_points_xy.tolist()}"
+    print(f"[PASS] 3D+Motion Frame-0 Object Prompt: pos=({px:.1f},{py:.1f}) on brown-on-brown target, neg={prompt.neg_points_xy.tolist()}")
+
+
 def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="real2sim_smoke_"))
     try:
         test_ransac_tilted_table_alignment()
         test_thin_object_asset_clamping(tmp)
         test_kabsch_ransac_with_outliers()
+        test_active_object_prompt_splits_touching_pile()
         try:
             import torch  # noqa: F401
             test_anti_penetration_and_mujoco_export(tmp)

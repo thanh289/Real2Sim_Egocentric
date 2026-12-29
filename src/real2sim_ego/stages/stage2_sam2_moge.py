@@ -1,13 +1,15 @@
-"""Stage 2 (Notebook 2): SAM 2 bidirectional mask tracking + MoGe-2 Metric 3D & Table Plane (z=0).
+"""Stage 2 (Notebook 2): 3D- & Motion-Grounded Single-Instance SAM 2 Tracking + MoGe-2 Table Plane (z=0).
 
-Key design points:
-1. Propagates SAM 2 BOTH forward AND backward (`reverse=True`) from Stage 1's contact frame so
-   Frame 0 yields a clean, unoccluded 2D mask of the active object before any hand touches it.
-2. Unloads SAM 2 (`del predictor; torch.cuda.empty_cache()`) before loading MoGe-2 so peak VRAM
-   remains ~4 GB on a single Tesla T4.
-3. Fits the table plane via RANSAC at Frame 0 (`z = 0`, `+Z` up) and stabilizes every subsequent
-   frame `t` against the table plane, eliminating MoGe-2 single-image temporal depth flicker AND
-   mild head-mounted camera tilt without heavy SLAM.
+Key architectural pipeline (eliminating EgoHOS multi-object merging & idle-hand false positives):
+1. Pass 1 (`SAM 2` Hands Only): Propagates left & right hand masks (`obj_id=2, 3`) from Stage 1 across
+   all frames `0..T-1`, then unloads SAM 2 so peak VRAM stays ~3-4 GB on a Tesla T4.
+2. Pass 2 (`MoGe-2` Metric 3D + RANSAC `z = 0` Table Plane): Computes metric pointmaps, stabilizes every
+   frame `t` to the `z = 0` tabletop plane, and extracts Frame-0 3D elevation `pts_world_0` + per-frame
+   height maps `z_world_maps` above the table, then unloads MoGe-2.
+3. Pass 3 (`discover_moved_object_prompt_frame0` + `SAM 2` Single Active Object): Finds the exact single
+   3D tabletop object at unoccluded Frame 0 that disappeared/moved after hand contact (ignoring touching
+   stationary neighbors, arm cast shadows, and objects touched by an idle resting hand), prompts SAM 2 at
+   Frame 0 with positive interior points + negative neighbor points, and tracks forward `0..T-1`.
 """
 
 from __future__ import annotations
@@ -17,13 +19,14 @@ import gc
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 from tqdm import tqdm
 
 from real2sim_ego.config import PipelineConfig, load_config
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
+from real2sim_ego.utils.active_object_prompt import Frame0ObjectPrompt, discover_moved_object_prompt_frame0
 from real2sim_ego.utils.geometry3d import (
     fit_table_plane_ransac,
     stabilize_frame_to_table,
@@ -35,7 +38,6 @@ from real2sim_ego.utils.video import dump_frames_to_jpeg_dir, list_videos, read_
 def denormalize_moge_intrinsics(K_norm: np.ndarray, width: int, height: int) -> np.ndarray:
     """Convert MoGe-2 normalized `(3, 3)` intrinsics into pixel-space intrinsics `K_px`."""
     K_px = K_norm.astype(np.float64).copy()
-    # If focal length is already > 10, it is already in pixels; otherwise normalized by W, H
     if K_px[0, 0] < 10.0:
         K_px[0, 0] *= float(width)
         K_px[0, 2] *= float(width)
@@ -44,129 +46,175 @@ def denormalize_moge_intrinsics(K_norm: np.ndarray, width: int, height: int) -> 
     return K_px.astype(np.float32)
 
 
-def run_sam2_bidirectional(
-    frames_rgb: np.ndarray,
+def _free_torch_vram() -> None:
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def run_sam2_hands_bidirectional(
+    tmp_jpeg_dir: Path,
+    num_frames: int,
+    height: int,
+    width: int,
     s1_arrays: Dict[str, np.ndarray],
     s1_meta: Dict[str, object],
     model_id: str,
     device: str,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Track active object (`id=1`), left hand (`id=2`), right hand (`id=3`) across all frames."""
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Track left hand (`id=2`) and right hand (`id=3`) across all frames `0..T-1`."""
     import torch
     from sam2.sam2_video_predictor import SAM2VideoPredictor  # type: ignore
 
-    T, H, W, _ = frames_rgb.shape
-    obj_masks = np.zeros((T, H, W), dtype=bool)
-    left_masks = np.zeros((T, H, W), dtype=bool)
-    right_masks = np.zeros((T, H, W), dtype=bool)
+    left_masks = np.zeros((num_frames, height, width), dtype=bool)
+    right_masks = np.zeros((num_frames, height, width), dtype=bool)
 
-    contact_t = int(s1_meta.get("contact_frame_idx", -1))
-    if contact_t < 0:
-        return obj_masks, left_masks, right_masks
+    l_idx = int(s1_meta.get("left_init_frame_idx", -1))
+    r_idx = int(s1_meta.get("right_init_frame_idx", -1))
+    has_l = l_idx >= 0 and np.count_nonzero(s1_arrays.get("left_hand_mask_init", 0)) > 0
+    has_r = r_idx >= 0 and np.count_nonzero(s1_arrays.get("right_hand_mask_init", 0)) > 0
+    if not has_l and not has_r:
+        return left_masks, right_masks
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_frames_"))
+    valid_hand_frames = ([l_idx] if has_l else []) + ([r_idx] if has_r else [])
+    min_f = min(valid_hand_frames)
+    max_f = max(valid_hand_frames)
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.set_device(dev)
+    predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev).to(dev).eval()
+
+    def _register_hands(state: object) -> None:
+        for f_i, oid, m_key, b_key, flag in [
+            (l_idx, 2, "left_hand_mask_init", "left_hand_box_xyxy", has_l),
+            (r_idx, 3, "right_hand_mask_init", "right_hand_box_xyxy", has_r),
+        ]:
+            if not flag:
+                continue
+            if hasattr(predictor, "add_new_mask"):
+                mask_t = torch.from_numpy(s1_arrays[m_key] > 0).to(device=dev)
+                predictor.add_new_mask(state, frame_idx=f_i, obj_id=oid, mask=mask_t)
+            else:
+                box_t = torch.from_numpy(s1_arrays[b_key].astype(np.float32)).to(device=dev)
+                predictor.add_new_points_or_box(state, frame_idx=f_i, obj_id=oid, box=box_t)
+
+    amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
     try:
-        dump_frames_to_jpeg_dir(frames_rgb, tmp_dir)
-        dev = torch.device(device)
-        if dev.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.set_device(dev)
-        predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev)
-        predictor = predictor.to(dev).eval()
-
-        amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
         with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, enabled=(dev.type == "cuda")):
-            # Pass 1: Forward propagation from prompt frames
-            state_fwd = predictor.init_state(video_path=str(tmp_dir))
-            _register_sam2_prompts(predictor, state_fwd, s1_arrays, s1_meta, device)
+            state_fwd = predictor.init_state(video_path=str(tmp_jpeg_dir))
+            _register_hands(state_fwd)
             for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
-                state_fwd, start_frame_idx=0 if min(_valid_prompt_frames(s1_meta)) == 0 else contact_t, reverse=False
+                state_fwd, start_frame_idx=min_f, reverse=False
             ):
-                _store_sam2_slice(f_idx, obj_ids, mask_logits, obj_masks, left_masks, right_masks)
+                for i, oid in enumerate(obj_ids):
+                    m = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
+                    if oid == 2:
+                        left_masks[f_idx] = m
+                    elif oid == 3:
+                        right_masks[f_idx] = m
 
-            # Pass 2: Backward propagation from contact_t back to Frame 0 (clean unoccluded object!)
-            if contact_t > 0:
-                state_bwd = predictor.init_state(video_path=str(tmp_dir))
-                _register_sam2_prompts(predictor, state_bwd, s1_arrays, s1_meta, device)
+            if max_f > 0:
+                state_bwd = predictor.init_state(video_path=str(tmp_jpeg_dir))
+                _register_hands(state_bwd)
                 for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
-                    state_bwd, start_frame_idx=contact_t, reverse=True
+                    state_bwd, start_frame_idx=max_f, reverse=True
                 ):
-                    _store_sam2_slice(f_idx, obj_ids, mask_logits, obj_masks, left_masks, right_masks)
-
-        del predictor
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+                    for i, oid in enumerate(obj_ids):
+                        m = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
+                        if oid == 2 and not np.any(left_masks[f_idx]):
+                            left_masks[f_idx] = m
+                        elif oid == 3 and not np.any(right_masks[f_idx]):
+                            right_masks[f_idx] = m
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        del predictor
+        _free_torch_vram()
 
-    return obj_masks, left_masks, right_masks
-
-
-def _valid_prompt_frames(s1_meta: Dict[str, object]) -> list[int]:
-    frames = [
-        int(s1_meta.get("contact_frame_idx", -1)),
-        int(s1_meta.get("left_init_frame_idx", -1)),
-        int(s1_meta.get("right_init_frame_idx", -1)),
-    ]
-    valid = [f for f in frames if f >= 0]
-    return valid if valid else [0]
+    return left_masks, right_masks
 
 
-def _register_sam2_prompts(
-    predictor: object,
-    state: object,
-    s1_arrays: Dict[str, np.ndarray],
-    s1_meta: Dict[str, object],
+def run_sam2_single_object_from_frame0(
+    tmp_jpeg_dir: Path,
+    num_frames: int,
+    height: int,
+    width: int,
+    prompt: Frame0ObjectPrompt,
+    model_id: str,
     device: str,
-) -> None:
+) -> np.ndarray:
+    """Prompt SAM 2 at unoccluded Frame 0 with positive + negative clicks and track forward `0..T-1`."""
     import torch
+    from sam2.sam2_video_predictor import SAM2VideoPredictor  # type: ignore
 
-    def _add_mask_or_box(frame_idx: int, obj_id: int, mask: np.ndarray, box: np.ndarray) -> None:
-        if frame_idx < 0 or np.count_nonzero(mask) == 0:
-            return
-        if hasattr(predictor, "add_new_mask"):
-            mask_t = torch.from_numpy(mask > 0).to(device=device)
-            predictor.add_new_mask(state, frame_idx=frame_idx, obj_id=obj_id, mask=mask_t)
-        else:
-            box_t = torch.from_numpy(box.astype(np.float32)).to(device=device)
-            predictor.add_new_points_or_box(state, frame_idx=frame_idx, obj_id=obj_id, box=box_t)
+    obj_masks = np.zeros((num_frames, height, width), dtype=bool)
+    if prompt.pos_points_xy.shape[0] == 0:
+        return obj_masks
 
-    _add_mask_or_box(
-        int(s1_meta.get("contact_frame_idx", -1)),
-        1,
-        s1_arrays["contact_obj_mask"],
-        s1_arrays["contact_obj_box_xyxy"],
-    )
-    _add_mask_or_box(
-        int(s1_meta.get("left_init_frame_idx", -1)),
-        2,
-        s1_arrays["left_hand_mask_init"],
-        s1_arrays["left_hand_box_xyxy"],
-    )
-    _add_mask_or_box(
-        int(s1_meta.get("right_init_frame_idx", -1)),
-        3,
-        s1_arrays["right_hand_mask_init"],
-        s1_arrays["right_hand_box_xyxy"],
+    pts_all = np.concatenate([prompt.pos_points_xy, prompt.neg_points_xy], axis=0).astype(np.float32)
+    lbl_all = np.concatenate(
+        [
+            np.ones((prompt.pos_points_xy.shape[0],), dtype=np.int32),
+            np.zeros((prompt.neg_points_xy.shape[0],), dtype=np.int32),
+        ],
+        axis=0,
     )
 
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.set_device(dev)
+    predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev).to(dev).eval()
+    amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
 
-def _store_sam2_slice(
-    f_idx: int,
-    obj_ids: list[int],
-    mask_logits: object,
-    obj_masks: np.ndarray,
-    left_masks: np.ndarray,
-    right_masks: np.ndarray,
-) -> None:
-    for i, oid in enumerate(obj_ids):
-        m = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
-        if oid == 1:
-            obj_masks[f_idx] = m
-        elif oid == 2:
-            left_masks[f_idx] = m
-        elif oid == 3:
-            right_masks[f_idx] = m
+    try:
+        with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, enabled=(dev.type == "cuda")):
+            state = predictor.init_state(video_path=str(tmp_jpeg_dir))
+            pts_t = torch.tensor(pts_all, dtype=torch.float32, device=dev)
+            lbl_t = torch.tensor(lbl_all, dtype=torch.int32, device=dev)
+
+            # First prompt with pure points + negative neighbor clicks so SAM 2 splits touching fruits cleanly
+            _, _, init_logits = predictor.add_new_points_or_box(
+                state,
+                frame_idx=0,
+                obj_id=1,
+                points=pts_t,
+                labels=lbl_t,
+            )
+            m0 = (init_logits[0, 0] > 0.0).detach().cpu().numpy()
+            m0_area = int(np.count_nonzero(m0))
+
+            if prompt.box_xyxy is not None:
+                bx1, by1, bx2, by2 = prompt.box_xyxy
+                box_area = max(1.0, float((bx2 - bx1) * (by2 - by1)))
+                # Guardrail: if pure-point prompt leaked onto the desk (> 24k px & > 3.8x candidate box)
+                # OR grabbed only a tiny inner crease (< 45 px inside a large box like an open cardboard box),
+                # re-anchor with `box + points`!
+                leaked_onto_table = (m0_area > 24000) and (m0_area > 3.8 * box_area)
+                under_segmented_part = (m0_area < 45) or (box_area >= 1800.0 and m0_area < 0.14 * box_area)
+                if leaked_onto_table or under_segmented_part:
+                    predictor.reset_state(state)
+                    box_t = torch.tensor(prompt.box_xyxy, dtype=torch.float32, device=dev)
+                    predictor.add_new_points_or_box(
+                        state,
+                        frame_idx=0,
+                        obj_id=1,
+                        points=pts_t,
+                        labels=lbl_t,
+                        box=box_t,
+                    )
+
+            for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
+                state, start_frame_idx=0, reverse=False
+            ):
+                for i, oid in enumerate(obj_ids):
+                    if oid == 1:
+                        obj_masks[f_idx] = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
+    finally:
+        del predictor
+        _free_torch_vram()
+
+    return obj_masks
 
 
 def load_moge2_model(model_id: str, device: str) -> object:
@@ -181,21 +229,22 @@ def load_moge2_model(model_id: str, device: str) -> object:
             if device.startswith("cuda") and torch.cuda.is_available():
                 model = model.half()
             return model
-        except Exception as exc:  # pragma: no cover - network/hub fallback
+        except Exception as exc:  # pragma: no cover
             last_err = exc
     raise RuntimeError(f"Failed to load MoGe-2 from {candidates}: {last_err}")
 
 
-def run_moge2_and_anchor_table(
+def run_moge2_table_and_elevation(
     frames_rgb: np.ndarray,
-    obj_masks: np.ndarray,
     left_masks: np.ndarray,
     right_masks: np.ndarray,
     moge_model: object,
     cfg: PipelineConfig,
     device: str,
-) -> Dict[str, np.ndarray]:
-    """Infer MoGe-2 metric pointmaps and lock the table plane to `z = 0` across all frames."""
+) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """Infer MoGe-2 metric pointmaps, lock the table plane to `z = 0` across all frames, and return
+    `(geom_dict, pts_world_0 [H, W, 3], z_world_maps [T, H, W])` for 3D moved-object discovery!
+    """
     import torch
 
     T, H, W, _ = frames_rgb.shape
@@ -205,15 +254,16 @@ def run_moge2_and_anchor_table(
     x0, x1 = int(W * (1.0 - r) * 0.5), int(W * (1.0 + r) * 0.5)
     central_mask[y0:y1, x0:x1] = True
 
-    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
 
     depth_maps = np.zeros((T, H, W), dtype=np.float16)
     valid_depth_masks = np.zeros((T, H, W), dtype=bool)
     intrinsics_px = np.zeros((T, 3, 3), dtype=np.float32)
     T_world_from_cam = np.repeat(np.eye(4, dtype=np.float32)[None, ...], T, axis=0)
-
-    obj_pts_world_0 = np.zeros((0, 3), dtype=np.float32)
     table_inliers_0 = np.zeros((H, W), dtype=bool)
+
+    pts_world_0 = np.zeros((H, W, 3), dtype=np.float32)
+    z_world_maps = np.zeros((T, H, W), dtype=np.float32)
 
     use_fp16 = device.startswith("cuda") and torch.cuda.is_available()
     tensor_dtype = torch.float16 if use_fp16 else torch.float32
@@ -233,9 +283,10 @@ def run_moge2_and_anchor_table(
         K_norm = out["intrinsics"].float().cpu().numpy()    # (3, 3)
         nrm_cam = out["normal"].float().cpu().numpy() if "normal" in out and out["normal"] is not None else None
 
-        fg_union = (obj_masks[t] | left_masks[t] | right_masks[t]).astype(np.uint8)
-        fg_dilated = cv2.dilate(fg_union, dilate_kernel, iterations=1) > 0
-        table_cand = v_mask & (~fg_dilated) & central_mask & np.isfinite(pts_cam).all(axis=-1)
+        hands_u8 = (left_masks[t] | right_masks[t]).astype(np.uint8)
+        hands_dilated = cv2.dilate(hands_u8, dilate_kernel, iterations=1) > 0
+        finite_m = v_mask & np.isfinite(pts_cam).all(axis=-1)
+        table_cand = finite_m & (~hands_dilated) & central_mask
 
         if t == 0:
             T_w_c, table_inliers_0 = fit_table_plane_ransac(
@@ -247,14 +298,7 @@ def run_moge2_and_anchor_table(
                 normal_cos_thresh=cfg.stage2_geometry.normal_cos_thresh,
             )
             T_world_from_cam[0] = T_w_c.astype(np.float32)
-
-            # Extract clean unoccluded Frame-0 object 3D point cloud in table world coords!
-            obj_valid_0 = obj_masks[0] & v_mask & np.isfinite(pts_cam).all(axis=-1)
-            if np.count_nonzero(obj_valid_0) > 0:
-                pts_obj_cam = pts_cam[obj_valid_0]
-                obj_pts_world_0 = transform_points(T_w_c, pts_obj_cam).astype(np.float32)
         else:
-            # Anchor frame t's table pixels to z = 0; fallback to previous frame's transform if heavily occluded
             cand_t = table_cand & table_inliers_0
             if np.count_nonzero(cand_t) < 200:
                 cand_t = table_cand
@@ -268,21 +312,61 @@ def run_moge2_and_anchor_table(
             except Exception:
                 T_world_from_cam[t] = T_world_from_cam[t - 1]
 
+        # Transform valid 3D camera points into `z = 0` table world space
+        R_wc = T_world_from_cam[t][:3, :3]
+        p_wc = T_world_from_cam[t][:3, 3]
+        pts_safe = np.nan_to_num(pts_cam, nan=0.0)
+        if t == 0:
+            pw0 = pts_safe @ R_wc.T + p_wc[None, None, :]
+            pw0[~finite_m] = 0.0
+            pts_world_0 = pw0.astype(np.float32)
+            z_world_maps[0] = pts_world_0[..., 2]
+        else:
+            zt = (
+                pts_safe[..., 0] * R_wc[2, 0]
+                + pts_safe[..., 1] * R_wc[2, 1]
+                + pts_safe[..., 2] * R_wc[2, 2]
+                + p_wc[2]
+            )
+            zt[~finite_m] = 0.0
+            z_world_maps[t] = zt.astype(np.float32)
+
         depth_maps[t] = np.clip(depth_m, 0.0, 20.0).astype(np.float16)
-        valid_depth_masks[t] = v_mask
+        valid_depth_masks[t] = finite_m
         intrinsics_px[t] = denormalize_moge_intrinsics(K_norm, width=W, height=H)
 
-    return {
+    geom = {
         "depth_maps": depth_maps,
-        "valid_depth_masks": np.packbits(valid_depth_masks, axis=-1),
+        "valid_depth_masks_bool": valid_depth_masks,
         "intrinsics_px": intrinsics_px,
         "T_world_from_cam": T_world_from_cam,
-        "obj_pts_world_0": obj_pts_world_0,
         "table_inliers_0": table_inliers_0.astype(np.uint8),
-        "obj_masks_packed": np.packbits(obj_masks, axis=-1),
-        "left_masks_packed": np.packbits(left_masks, axis=-1),
-        "right_masks_packed": np.packbits(right_masks, axis=-1),
     }
+    return geom, pts_world_0, z_world_maps
+
+
+def compute_instance_contact_flags(
+    obj_masks: np.ndarray,
+    left_masks: np.ndarray,
+    right_masks: np.ndarray,
+) -> Tuple[np.ndarray, int]:
+    """Compute per-frame binary contact flags `(T,)` strictly between the single tracked object and hands."""
+    T = obj_masks.shape[0]
+    flags = np.zeros(T, dtype=np.uint8)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    best_t = 0
+    best_overlap = -1
+    for t in range(T):
+        if not np.any(obj_masks[t]):
+            continue
+        obj_dil = cv2.dilate(obj_masks[t].astype(np.uint8), k, iterations=1) > 0
+        ov = int(np.count_nonzero(obj_dil & (left_masks[t] | right_masks[t])))
+        if ov >= 12:
+            flags[t] = 1
+            if ov > best_overlap:
+                best_overlap = ov
+                best_t = t
+    return flags, best_t
 
 
 def unpack_bool_masks(packed: np.ndarray, width: int) -> np.ndarray:
@@ -291,7 +375,7 @@ def unpack_bool_masks(packed: np.ndarray, width: int) -> np.ndarray:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 2: SAM 2 bidirectional masks + MoGe-2 Table Plane z=0")
+    parser = argparse.ArgumentParser(description="Stage 2: Single-Instance SAM 2 + MoGe-2 Table Plane z=0")
     parser.add_argument("--video_dir", type=str, required=True)
     parser.add_argument("--stage1_dir", type=str, required=True)
     parser.add_argument("--out_dir", type=str, required=True)
@@ -307,8 +391,6 @@ def main() -> None:
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Pass A: Run SAM 2 per video, then unload SAM 2 before loading MoGe-2 (or run per video cleanly)
-    moge_model = None
     for vid in tqdm(videos, desc=f"Stage2 SAM2+MoGe2 (shard {args.shard_id})"):
         s1_path = Path(args.stage1_dir) / f"{vid.stem}.npz"
         out_npz = out_root / f"{vid.stem}.npz"
@@ -316,58 +398,117 @@ def main() -> None:
             continue
 
         s1_arrays, s1_meta = load_stage_npz(s1_path)
-        if not s1_meta.get("has_valid_contact", False):
-            tqdm.write(f"[Stage 2] Skipping {vid.name} (flagged NO_CONTACT in Stage 1).")
+        has_any_hand = (
+            int(s1_meta.get("left_init_frame_idx", -1)) >= 0
+            or int(s1_meta.get("right_init_frame_idx", -1)) >= 0
+        )
+        if not has_any_hand and not s1_meta.get("has_valid_contact", False):
+            tqdm.write(f"[Stage 2] Skipping {vid.name} (no hands detected in Stage 1).")
             continue
 
         frames_rgb, eff_fps, _ = read_video_frames(
             vid, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
         )
+        T, H, W, _ = frames_rgb.shape
 
-        # Free MoGe-2 temporarily while running SAM 2 so single 16GB GPU never has two ViT-L loaded
-        if moge_model is not None:
-            import torch
-            del moge_model
-            moge_model = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_frames_"))
+        try:
+            dump_frames_to_jpeg_dir(frames_rgb, tmp_dir)
 
-        obj_masks, left_masks, right_masks = run_sam2_bidirectional(
-            frames_rgb,
-            s1_arrays=s1_arrays,
-            s1_meta=s1_meta,
-            model_id=cfg.stage2_geometry.sam2_model_id,
-            device=args.device,
-        )
+            # 1. Track Left & Right Hands across 0..T-1 via SAM 2, then free VRAM
+            left_masks, right_masks = run_sam2_hands_bidirectional(
+                tmp_jpeg_dir=tmp_dir,
+                num_frames=T,
+                height=H,
+                width=W,
+                s1_arrays=s1_arrays,
+                s1_meta=s1_meta,
+                model_id=cfg.stage2_geometry.sam2_model_id,
+                device=args.device,
+            )
 
-        # Fallback: if backward propagation lost tiny object at Frame 0, find earliest frame with >=50px
+            # 2. Run MoGe-2 across 0..T-1 to lock z=0 table plane & obtain 3D tabletop height maps, then free VRAM
+            moge_model = load_moge2_model(cfg.stage2_geometry.moge_model_id, device=args.device)
+            try:
+                geom, pts_world_0, z_world_maps = run_moge2_table_and_elevation(
+                    frames_rgb=frames_rgb,
+                    left_masks=left_masks,
+                    right_masks=right_masks,
+                    moge_model=moge_model,
+                    cfg=cfg,
+                    device=args.device,
+                )
+            finally:
+                del moge_model
+                _free_torch_vram()
+
+            # 3. Discover the single moved 3D tabletop object at unoccluded Frame 0!
+            prompt = discover_moved_object_prompt_frame0(
+                frames_rgb=frames_rgb,
+                left_hand_masks=left_masks,
+                right_hand_masks=right_masks,
+                table_inliers_0=geom["table_inliers_0"],
+                pts_world_0=pts_world_0,
+                z_world_maps=z_world_maps,
+                fallback_contact_mask=s1_arrays.get("contact_obj_mask"),
+            )
+
+            # 4. Prompt SAM 2 at Frame 0 with positive + negative clicks and track forward 0..T-1!
+            raw_obj_masks = run_sam2_single_object_from_frame0(
+                tmp_jpeg_dir=tmp_dir,
+                num_frames=T,
+                height=H,
+                width=W,
+                prompt=prompt,
+                model_id=cfg.stage2_geometry.sam2_model_id,
+                device=args.device,
+            )
+            # Ensure occluding hand pixels in front of the object are never labeled as object surface
+            obj_masks = raw_obj_masks & (~(left_masks | right_masks))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        valid_depth_masks: np.ndarray = geom.pop("valid_depth_masks_bool")
         first_valid_obj_t = 0
-        if np.count_nonzero(obj_masks[0]) < 50:
-            valid_ts = [t for t in range(frames_rgb.shape[0]) if np.count_nonzero(obj_masks[t]) >= 50]
+        if np.count_nonzero(obj_masks[0] & valid_depth_masks[0]) < 25:
+            valid_ts = [t for t in range(T) if np.count_nonzero(obj_masks[t] & valid_depth_masks[t]) >= 25]
             if valid_ts:
                 first_valid_obj_t = valid_ts[0]
-                obj_masks[0] = obj_masks[first_valid_obj_t]
 
-        moge_model = load_moge2_model(cfg.stage2_geometry.moge_model_id, device=args.device)
-        geom_arrays = run_moge2_and_anchor_table(
-            frames_rgb=frames_rgb,
-            obj_masks=obj_masks,
-            left_masks=left_masks,
-            right_masks=right_masks,
-            moge_model=moge_model,
-            cfg=cfg,
-            device=args.device,
-        )
-        geom_arrays["contact_flags"] = s1_arrays["contact_flags"]
+        obj_valid_0 = obj_masks[0] & valid_depth_masks[0]
+        if np.count_nonzero(obj_valid_0) >= 15:
+            obj_pts_world_0 = pts_world_0[obj_valid_0].astype(np.float32)
+        else:
+            obj_pts_world_0 = np.zeros((0, 3), dtype=np.float32)
+
+        contact_flags, instance_contact_t = compute_instance_contact_flags(obj_masks, left_masks, right_masks)
+
+        geom_arrays = {
+            "depth_maps": geom["depth_maps"],
+            "valid_depth_masks": np.packbits(valid_depth_masks, axis=-1),
+            "intrinsics_px": geom["intrinsics_px"],
+            "T_world_from_cam": geom["T_world_from_cam"],
+            "obj_pts_world_0": obj_pts_world_0,
+            "table_inliers_0": geom["table_inliers_0"],
+            "obj_masks_packed": np.packbits(obj_masks, axis=-1),
+            "left_masks_packed": np.packbits(left_masks, axis=-1),
+            "right_masks_packed": np.packbits(right_masks, axis=-1),
+            "contact_flags": contact_flags,
+        }
 
         s2_meta = dict(s1_meta)
         s2_meta["fps"] = eff_fps
         s2_meta["clean_asset_frame_idx"] = int(first_valid_obj_t)
-        s2_meta["frame0_obj_point_count"] = int(geom_arrays["obj_pts_world_0"].shape[0])
+        s2_meta["contact_frame_idx"] = int(instance_contact_t)
+        s2_meta["frame0_obj_point_count"] = int(obj_pts_world_0.shape[0])
+        s2_meta["frame0_prompt_pos_xy"] = prompt.pos_points_xy.round(1).tolist()
+        s2_meta["frame0_prompt_neg_xy"] = prompt.neg_points_xy.round(1).tolist()
+        s2_meta["frame0_prompt_peak"] = round(float(prompt.score_map_0.max()), 4)
         save_stage_npz(out_npz, arrays=geom_arrays, meta=s2_meta)
         tqdm.write(
-            f"[Stage 2] {vid.name}: saved {s2_meta['frame0_obj_point_count']} clean frame-0 object 3D pts."
+            f"[Stage 2] {vid.name}: pos={s2_meta['frame0_prompt_pos_xy']} "
+            f"neg={len(s2_meta['frame0_prompt_neg_xy'])} peak={s2_meta['frame0_prompt_peak']:.3f} -> "
+            f"{s2_meta['frame0_obj_point_count']} clean frame-0 3D pts."
         )
 
 

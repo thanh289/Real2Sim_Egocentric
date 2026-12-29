@@ -573,7 +573,7 @@ def process_video_stage4(
         vid_path, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
     )
     raw_obj_masks = unpack_bool_masks(s2_arrays["obj_masks_packed"], width=W)
-    anchor_t = int(s2_meta.get("contact_frame_idx", raw_obj_masks.shape[0] // 3))
+    anchor_t = int(s2_meta.get("clean_asset_frame_idx", 0))
     obj_masks = clean_temporal_object_masks(raw_obj_masks, anchor_t=anchor_t)
 
     left_masks = unpack_bool_masks(s2_arrays["left_masks_packed"], width=W)
