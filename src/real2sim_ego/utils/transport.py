@@ -101,8 +101,8 @@ def resting_rotation(current, asset):
     return Rotation.from_rotvec(turn*angle/max(np.linalg.norm(turn),1e-10)).as_matrix()@current
 
 
-def release_test(model, pos, quat):
-    """Simulate one second from rest. Hands stay parked, object qpos is never replayed."""
+def release_test(model, pos, quat, velocity=None):
+    """Simulate one second from the specified free-joint velocity. Hands stay parked, object qpos is never replayed."""
     import mujoco
     data = mujoco.MjData(model)
     data.mocap_pos[:] = [0.,0.,5.]
@@ -114,6 +114,9 @@ def release_test(model, pos, quat):
     q[3:] = quat/np.linalg.norm(quat)
     initial = q.copy()
     data.qvel[:] = 0.
+    dof = model.jnt_dofadr[joint]
+    if velocity is not None:
+        data.qvel[dof:dof+6] = velocity
     peak = peak_angle = 0.
     steps = max(1,round(1./model.opt.timestep))
     for i in range(0,steps,5):
@@ -121,8 +124,8 @@ def release_test(model, pos, quat):
         peak = max(peak,float(np.linalg.norm(q[:2]-initial[:2])*1000))
         angle = np.rad2deg(2*np.arccos(np.clip(abs(q[3:]@initial[3:]),0.,1.)))
         peak_angle = max(peak_angle,float(angle))
-    speed = float(np.linalg.norm(data.qvel[:3])*1000)
-    spin = float(np.rad2deg(np.linalg.norm(data.qvel[3:6])))
+    speed = float(np.linalg.norm(data.qvel[dof:dof+3])*1000)
+    spin = float(np.rad2deg(np.linalg.norm(data.qvel[dof+3:dof+6])))
     stable = (peak<=15 and peak_angle<=20 and speed<=10 and spin<=15
               and abs(float(q[2]-initial[2]))<=.005 and data.ncon>0)
     return dict(physics_stable=bool(stable), physics_settle_drift_mm=peak,
@@ -136,9 +139,17 @@ def validate_releases(model, arrays, meta):
         t = event["release_frame"]
         if t is not None:
             check = release_test(model,arrays["obj_pos_world"][t],arrays["obj_quat_wxyz"][t])
-            checks.append(dict(frame=t,**check))
+            checks.append(dict(frame=t, mode="static", **check))
+            if t>0:
+                # Freejoint linear velocity is world-frame, angular velocity body-frame.
+                p, r = arrays["obj_pos_world"], arrays["obj_rot_world"]
+                vel = float(meta["fps"])*np.r_[p[t]-p[t-1],
+                      Rotation.from_matrix(r[t-1].T@r[t]).as_rotvec()]
+                moving = release_test(model,p[t],arrays["obj_quat_wxyz"][t],vel)
+                checks.append(dict(frame=t, mode="moving", **moving,
+                                   initial_speed_mm_s=float(1000*np.linalg.norm(vel[:3])),
+                                   initial_spin_deg_s=float(np.degrees(np.linalg.norm(vel[3:])))))
     return dict(physics_checks=checks,
                 physics_stable=all(c["physics_stable"] for c in checks) if checks else None,
                 physics_settle_drift_mm=max((c["physics_settle_drift_mm"] for c in checks),default=None),
                 physics_settle_rotation_deg=max((c["physics_settle_rotation_deg"] for c in checks),default=None))
-

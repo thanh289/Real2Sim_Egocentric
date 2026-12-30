@@ -203,6 +203,12 @@ def build_tabletop_object_asset(
         collision_h = max(measured_h, float(min_collision_thickness_m))
         vis_half = np.array([half_xy[0], half_xy[1], 0.5 * measured_h], dtype=np.float64)
         col_half = np.array([half_xy[0], half_xy[1], 0.5 * collision_h], dtype=np.float64)
+        # Near-spherical fits have an ill-conditioned shortest axis. Preserve
+        # volume and avoid inventing large spins to align a few mm of noise.
+        if col_half.max() <= 1.12*col_half.min():
+            col_half[:] = np.cbrt(np.prod(col_half))
+            vis_half[:] = col_half
+            measured_h = float(2*col_half[2])
         center_w_0 = np.array([center_xy[0], center_xy[1], z_bottom + col_half[2]], dtype=np.float64)
         return ObjectAssetSpec(
             geom_kind="ellipsoid",

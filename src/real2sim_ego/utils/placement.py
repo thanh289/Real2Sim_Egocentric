@@ -83,7 +83,7 @@ def held_sides(confidence):
     return (confidence>0).any(0)
 
 
-def settle(p, r, raw, supported, events, asset):
+def settle(p, r, raw, supported, events, asset, fps=15.):
     """Blend a confirmed placement to a fixed support pose without changing the carry."""
     from .grasp import support_height
     for event in events:
@@ -100,7 +100,17 @@ def settle(p, r, raw, supported, events, asset):
             from .transport import resting_rotation
             target = resting_rotation(target,asset)
         event["rest_adjustment_deg"] = float(np.rad2deg(Rotation.from_matrix(r[start].T@target).magnitude()))
-        alpha = np.clip(np.arange(stop-start)/(release-start),0.,1.)
+        duration = (release-start)/fps
+        # Ease out over the last half of the placement. Limit corrections
+        # without hiding an unstable residual orientation from MuJoCo.
+        requested = event["rest_adjustment_deg"]
+        applied = min(requested,45.,180.*duration)
+        if requested>applied:
+            target = Slerp([0,1],Rotation.from_matrix([r[start],target]))(applied/requested).as_matrix()
+        event.update(requested_rest_deg=requested, rest_adjustment_deg=applied,
+                     rest_limited=bool(requested>applied), rest_mean_deg_s=applied/duration)
+        x = np.clip(np.arange(stop-start)/(release-start),0.,1.)
+        alpha = np.where(x<=.5, x, x+(x-.5)*(1-x)*2)
         r[start:stop] = Slerp([0,1],Rotation.from_matrix([r[start],target]))(alpha).as_matrix()
         floor = support_height(r[start:stop],asset)
         dest[2] = floor[-1]

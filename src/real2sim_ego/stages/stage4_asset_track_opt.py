@@ -111,7 +111,9 @@ def track_points_2d_spatracker_or_flow(
 
     if backend == "spatracker_v2":
         try:
-            out = _run_spatracker_v2_2d(frames_rgb, seed_uv_0, obj_masks, hand_union_masks, model_id, device, rgbd)
+            from real2sim_ego.utils.spa_memory import run_profiles
+            out = run_profiles(_run_spatracker_v2_2d,frames_rgb,seed_uv_0,obj_masks,
+                               hand_union_masks,model_id,device,rgbd,diagnostics)
             diagnostics["tracker"] = backend
             return out
         except Exception as exc:
@@ -128,7 +130,7 @@ def _run_spatracker_v2_2d(
     hand_union_masks: np.ndarray,
     model_id: str,
     device: str,
-    rgbd,
+    rgbd, profile,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run `Yuxihenry/SpatialTrackerV2-Offline` on `(T, H, W, 3)` video with Frame-0 seed queries."""
     import torch
@@ -145,6 +147,17 @@ def _run_spatracker_v2_2d(
     # Its stream code uses .cuda() internally, so select the shard's GPU.
     with torch.cuda.device(device), torch.no_grad():
         model = Predictor.from_pretrained(model_id)
+        from real2sim_ego.utils.spa_memory import resize_rgbd
+        frames_rgb, seed_uv_0, rgbd, ratio, offset = resize_rgbd(
+            frames_rgb, seed_uv_0, rgbd, profile["long_side"])
+        if hasattr(model,"spatrack"):
+            core = model.spatrack
+            core.resolution = min(core.resolution,profile["resolution"])
+            core.track_num = min(core.track_num,2*profile["queries"])
+            if profile["window"] and model.S_wind>profile["window"]:
+                model.S_wind = profile["window"]
+                model.overlap = min(model.overlap,model.S_wind//2)
+            profile.update(actual_window=model.S_wind,internal_size=core.resolution)
         model.eval()
         model.to(device)
         video = torch.from_numpy(np.ascontiguousarray(frames_rgb)).permute(0,3,1,2).float()
@@ -154,13 +167,20 @@ def _run_spatracker_v2_2d(
         if not valid.any():
             raise ValueError("No usable RGB-D measurements")
         filled = np.where(valid,depth,np.median(depth[valid])).astype(np.float32)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
+        precision = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        mixed = profile["amp"] and torch.cuda.is_available()
+        profile["precision"] = str(precision) if mixed else "float32"
+        with torch.autocast("cuda", dtype=precision, enabled=mixed):
             pred = model(video, queries=queries, depth=filled, intrs=intrinsics,
                          extrs=poses, unc_metric=valid, fps=1, full_point=False,
                          query_no_BA=True, fixed_cam=False, stage=1, iters_track=4,
                          support_frame=len(video)-1, replace_ratio=.2)
         tracks = pred[5][...,:2].float().cpu().numpy()
-        vis = pred[6].reshape(len(video),len(queries)).float().cpu().numpy() > .5
+        tracks = (tracks-offset)/ratio
+        scores = pred[6].reshape(len(video),len(queries)).float().cpu().numpy()
+        if not np.isfinite(scores).all():
+            raise ValueError("Non-finite SpaTracker visibility")
+        vis = scores > .5
         if tracks.shape != (*vis.shape,2) or not np.isfinite(tracks).all():
             raise ValueError("Invalid SpaTrackerV2 tracks")
 
@@ -169,7 +189,9 @@ def _run_spatracker_v2_2d(
     for t in range(frames_rgb.shape[0]):
         u = np.clip(np.rint(tracks[t, :, 0]).astype(int), 0, W - 1)
         v = np.clip(np.rint(tracks[t, :, 1]).astype(int), 0, H - 1)
-        vis[t] = vis[t] & obj_masks[t, v, u] & (~hand_union_masks[t, v, u])
+        inside = ((tracks[t,:,0]>=0) & (tracks[t,:,0]<W) &
+                  (tracks[t,:,1]>=0) & (tracks[t,:,1]<H))
+        vis[t] = vis[t] & inside & obj_masks[t, v, u] & (~hand_union_masks[t, v, u])
     if len(vis)>1 and not vis[1:].any():
         raise ValueError("SpaTracker returned no visible tracks")
     return tracks, vis
@@ -740,7 +762,7 @@ def process_video_stage4(
         obj_pos_raw, selected, palms, np.column_stack([l_valid,r_valid]),
         asset.collision_half_extents, asset.geom_kind, fps,
         np.isin(diag["sources"],["kabsch","mask_centroid"]))
-    tqdm.write(f"[P4] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
+    tqdm.write(f"[P4.1] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
     tqdm.write(f"[Grasp] {vid_path.stem} supported L/R={(confidence>0).sum(0).tolist()} "
                f"depth recovery={(confidence==1).sum(0).tolist()}")
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
@@ -777,19 +799,23 @@ def process_video_stage4(
     clearance = classify_events(obj_pos_opt, obj_rot, confidence, events, asset_dict, fps)
     for event in events:
         states[event["transport_frame"]:event["place_frame"]] = "TRANSPORT"
-    settle(obj_pos_opt, obj_rot, obj_pos_raw, supported, events, asset_dict)
+    settle(obj_pos_opt, obj_rot, obj_pos_raw, supported, events, asset_dict, fps)
     metrics = report(obj_pos_opt, obj_rot, obj_pos_raw, events, asset_dict, diag["sources"])
     metrics.update(active_hand=hand_name(confidence), co_motion_matches=matches,
                    lift_detected=any(e["lift_detected"] for e in events))
-    tqdm.write(f"[P4] {vid_path.stem} events={events}")
+    tqdm.write(f"[P4.1] {vid_path.stem} events={events}")
     obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
     left_pre, right_pre = l_joints_opt, r_joints_opt
     l_joints_opt = refine(left_pre, l_valid, confidence[:,0], obj_pos_opt, obj_rot,
                           asset_dict, device, scfg.refine_steps)
     r_joints_opt = refine(right_pre, r_valid, confidence[:,1], obj_pos_opt, obj_rot,
                           asset_dict, device, scfg.refine_steps)
+    from real2sim_ego.utils.release import clear_rim
+    l_joints_opt = clear_rim(l_joints_opt,left_pre,l_valid,confidence[:,0],obj_pos_opt,obj_rot,asset_dict,events)
+    r_joints_opt = clear_rim(r_joints_opt,right_pre,r_valid,confidence[:,1],obj_pos_opt,obj_rot,asset_dict,events)
     s4_meta = dict(s2_meta)
-    s4_meta.update(refinement="skeleton_p4", tracker=diag["tracker"],
+    s4_meta["spa_attempts"] = diag.get("spa_attempts",[])
+    s4_meta.update(refinement="skeleton_p41", tracker=diag["tracker"],
                    task="pick_and_place", events=events, placement=metrics)
     if "camera_quality" not in s4_meta and "camera_inliers" in s2_arrays:
         counts = s2_arrays["camera_inliers"][1:]

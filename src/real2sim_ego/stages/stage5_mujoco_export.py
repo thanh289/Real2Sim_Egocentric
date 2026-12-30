@@ -525,7 +525,7 @@ def contact_quality(xml_path, arrays, meta, cfg):
         quality.update(meta["placement"], tracker=meta["tracker"], events=meta["events"])
         if meta["placement"]["placement_success"] is False:
             reasons.append("unstable_placement")
-    if meta.get("refinement") == "skeleton_p4":
+    if meta.get("refinement") in ("skeleton_p4","skeleton_p41"):
         from real2sim_ego.utils.transport import validate_releases
         physics = validate_releases(model, arrays, meta)
         placement = dict(meta["placement"], **physics)
@@ -538,7 +538,7 @@ def contact_quality(xml_path, arrays, meta, cfg):
         if any(not e["lift_detected"] for e in meta["events"]):
             reasons.append("no_confirmed_lift")
         meta["placement"] = placement
-        quality.update(placement, version=4)
+        quality.update(placement, version=4.1)
     for t in range(len(flags)):
         set_mujoco_frame_state(model, data, arrays, t)
         for i, side in enumerate(("left","right")):
@@ -558,6 +558,14 @@ def contact_quality(xml_path, arrays, meta, cfg):
         reasons.append("floating_object_without_hand")
     if not flags.any():
         reasons.append("no_supported_grasp")
+    task = np.zeros(len(flags),bool)
+    releasing = task.copy()
+    for e in meta.get("events",[]):
+        end = e["task_end_frame"]
+        stop = len(flags) if end is None else end+1
+        task[e["grasp_frame"]:stop] = True
+        if e["place_frame"] is not None:
+            releasing[e["place_frame"]:stop] = True
     for i, side in enumerate(("left","right")):
         active = (flags[:,i] > 0) & np.isfinite(gaps[:,i])
         valid = np.isfinite(gaps[:,i])
@@ -581,7 +589,18 @@ def contact_quality(xml_path, arrays, meta, cfg):
             wrist_mm = float(1000*np.linalg.norm(shift,axis=1).max())
             if wrist_mm > 1000*cfg.max_wrist_correction_m:
                 reasons.append(f"{side}_excess_wrist_correction")
+        # Include both hands, even if the contact anchor was removed.
+        phase = {}
+        for name, mask in (("grasp",active), ("release",releasing), ("task",task)):
+            use = mask & valid
+            deep = np.flatnonzero(use & (skeleton[:,i]<-cfg.max_skeleton_depth_mm))
+            phase[name] = dict(frames=int(use.sum()), deep_frames=deep.tolist(),
+                               deep_fraction=float(len(deep)/use.sum()) if use.any() else None,
+                               max_penetration_mm=max(0.,-float(skeleton[use,i].min())) if use.any() else None)
+            if name=="task" and len(deep):
+                reasons.append(f"{side}_task_penetration")
         quality["contact"][side] = dict(
+            phases=phase,
             max_wrist_correction_mm=wrist_mm,
             anchor_jump_frames=bad.tolist(),
             skeleton_signed_mm=[round(float(x),2) if np.isfinite(x) else None for x in skeleton[:,i]],
@@ -667,7 +686,7 @@ def export_batch_stage5(
                 k: {key: v[key] for key in ("p95_gap_mm", "deep_fraction", "clean_contact_ratio",
                                              "anchor_jump_frames", "max_wrist_correction_mm")}
                 for k,v in quality["contact"].items()}))
-        if meta.get("refinement") == "skeleton_p4":
+        if meta.get("refinement") in ("skeleton_p4","skeleton_p41"):
             save_stage_npz(scene_dir/"trajectory.npz",arrays,meta)
         else:
             shutil.copy2(s4_npz, scene_dir / "trajectory.npz")
