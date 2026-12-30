@@ -525,6 +525,20 @@ def contact_quality(xml_path, arrays, meta, cfg):
         quality.update(meta["placement"], tracker=meta["tracker"], events=meta["events"])
         if meta["placement"]["placement_success"] is False:
             reasons.append("unstable_placement")
+    if meta.get("refinement") == "skeleton_p4":
+        from real2sim_ego.utils.transport import validate_releases
+        physics = validate_releases(model, arrays, meta)
+        placement = dict(meta["placement"], **physics)
+        placement["geometric_placement_success"] = placement["placement_success"]
+        if physics["physics_stable"] is False:
+            placement["placement_success"] = False
+            reasons.append("unstable_physics_release")
+        if not meta["events"] or any(e["release_frame"] is None for e in meta["events"]):
+            reasons.append("incomplete_placement")
+        if any(not e["lift_detected"] for e in meta["events"]):
+            reasons.append("no_confirmed_lift")
+        meta["placement"] = placement
+        quality.update(placement, version=4)
     for t in range(len(flags)):
         set_mujoco_frame_state(model, data, arrays, t)
         for i, side in enumerate(("left","right")):
@@ -653,7 +667,10 @@ def export_batch_stage5(
                 k: {key: v[key] for key in ("p95_gap_mm", "deep_fraction", "clean_contact_ratio",
                                              "anchor_jump_frames", "max_wrist_correction_mm")}
                 for k,v in quality["contact"].items()}))
-        shutil.copy2(s4_npz, scene_dir / "trajectory.npz")
+        if meta.get("refinement") == "skeleton_p4":
+            save_stage_npz(scene_dir/"trajectory.npz",arrays,meta)
+        else:
+            shutil.copy2(s4_npz, scene_dir / "trajectory.npz")
         if "placement" in meta:
             manifest = dict(task=meta["task"], fps=meta["fps"], tracker=meta["tracker"],
                             events=meta["events"], accepted=accepted, **meta["placement"])
@@ -663,7 +680,8 @@ def export_batch_stage5(
                       "right_joints_world", "left_valid", "right_valid", "task_state",
                       "grasp_confidence", "contact_flags", "pose_source", "pose_inliers")
             indices = [np.arange(e["grasp_frame"],e["task_end_frame"]+1)
-                       for e in meta["events"] if e["task_end_frame"] is not None]
+                       for e in meta["events"] if e["task_end_frame"] is not None
+                       and e.get("lift_detected",True)]
             if indices:
                 ids = np.concatenate(indices)
                 save_stage_npz(scene_dir/"pick_place.npz",

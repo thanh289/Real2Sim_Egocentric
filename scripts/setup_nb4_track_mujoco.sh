@@ -18,7 +18,7 @@ if [ -f "${SPATRACKER_DIR}/models/SpaTrackV2/models/predictor.py" ]; then
   pip install -q decord easydict einx kornia prettytable flow_vis mediapy jaxtyping || echo "[NB4] Optional tracker dependencies unavailable"
   pip install -q 'git+https://github.com/EasternJournalist/utils3d.git@d3a577acf0a9ad7e513a1416449a07b6f47d967f' || echo "[NB4] utils3d unavailable"
   pip install -q pyceres pycolmap || echo "[NB4] Optional geometry dependencies unavailable"
-  PYTHONPATH="${SPATRACKER_DIR}:${PYTHONPATH:-}" python -c 'from models.SpaTrackV2.models.predictor import Predictor' || echo "[NB4] SpaTracker import failed, flow_moge remains available"
+  PYTHONPATH="${REPO_ROOT}/src:${SPATRACKER_DIR}:${PYTHONPATH:-}" python -c 'from real2sim_ego.utils.spa_compat import load_predictor; load_predictor()' || echo "[NB4] SpaTracker import failed, flow_moge remains available"
 fi
 
 pip install -q --no-deps -e "${REPO_ROOT}"

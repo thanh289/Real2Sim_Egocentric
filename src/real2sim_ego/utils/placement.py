@@ -96,6 +96,10 @@ def settle(p, r, raw, supported, events, asset):
         if asset["geom_kind"] in ("box","open_box","cylinder"):
             yaw = np.arctan2(target[1,0],target[0,0])
             target = Rotation.from_euler("z",yaw).as_matrix()
+        else:
+            from .transport import resting_rotation
+            target = resting_rotation(target,asset)
+        event["rest_adjustment_deg"] = float(np.rad2deg(Rotation.from_matrix(r[start].T@target).magnitude()))
         alpha = np.clip(np.arange(stop-start)/(release-start),0.,1.)
         r[start:stop] = Slerp([0,1],Rotation.from_matrix([r[start],target]))(alpha).as_matrix()
         floor = support_height(r[start:stop],asset)

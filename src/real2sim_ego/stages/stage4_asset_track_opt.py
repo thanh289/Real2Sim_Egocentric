@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from real2sim_ego.utils.interaction import classify
+from real2sim_ego.utils.transport import classify_events, hand_name, select_hands
 from real2sim_ego.utils.placement import segment, settle, report
 from real2sim_ego.utils.grasp import surface, stabilize, refine
 from dataclasses import asdict
@@ -137,7 +138,8 @@ def _run_spatracker_v2_2d(
     root = Path(__file__).resolve().parents[3] / "third_party" / "SpaTrackerV2"
     if root.is_dir() and str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    from models.SpaTrackV2.models.predictor import Predictor
+    from real2sim_ego.utils.spa_compat import load_predictor
+    Predictor = load_predictor()
 
     # Upstream Predictor.to mutates the module and does not return self.
     # Its stream code uses .cuda() internally, so select the shard's GPU.
@@ -732,11 +734,13 @@ def process_video_stage4(
     fps = float(s2_meta["fps"])
     palms = np.stack([j[:,[0,5,9,13,17]].mean(1) for j in (l_joints_raw,r_joints_raw)],1)
     raw_confidence = confidence
+    selected, matches = select_hands(obj_pos_raw, palms, np.column_stack([l_valid,r_valid]),
+                                     raw_confidence, fps)
     confidence, states, supported, events = segment(
-        obj_pos_raw, raw_confidence, palms, np.column_stack([l_valid,r_valid]),
+        obj_pos_raw, selected, palms, np.column_stack([l_valid,r_valid]),
         asset.collision_half_extents, asset.geom_kind, fps,
         np.isin(diag["sources"],["kabsch","mask_centroid"]))
-    tqdm.write(f"[P3] {vid_path.stem} tracker={diag['tracker']} events={events}")
+    tqdm.write(f"[P4] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
     tqdm.write(f"[Grasp] {vid_path.stem} supported L/R={(confidence>0).sum(0).tolist()} "
                f"depth recovery={(confidence==1).sum(0).tolist()}")
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
@@ -770,8 +774,14 @@ def process_video_stage4(
     asset_dict["collision_half_extents"] = asset.collision_half_extents.tolist()
 
     obj_pos_opt, obj_rot = stabilize(obj_pos_opt, obj_rot, confidence, asset_dict, fps, legacy_rest=False)
+    clearance = classify_events(obj_pos_opt, obj_rot, confidence, events, asset_dict, fps)
+    for event in events:
+        states[event["transport_frame"]:event["place_frame"]] = "TRANSPORT"
     settle(obj_pos_opt, obj_rot, obj_pos_raw, supported, events, asset_dict)
     metrics = report(obj_pos_opt, obj_rot, obj_pos_raw, events, asset_dict, diag["sources"])
+    metrics.update(active_hand=hand_name(confidence), co_motion_matches=matches,
+                   lift_detected=any(e["lift_detected"] for e in events))
+    tqdm.write(f"[P4] {vid_path.stem} events={events}")
     obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
     left_pre, right_pre = l_joints_opt, r_joints_opt
     l_joints_opt = refine(left_pre, l_valid, confidence[:,0], obj_pos_opt, obj_rot,
@@ -779,7 +789,7 @@ def process_video_stage4(
     r_joints_opt = refine(right_pre, r_valid, confidence[:,1], obj_pos_opt, obj_rot,
                           asset_dict, device, scfg.refine_steps)
     s4_meta = dict(s2_meta)
-    s4_meta.update(refinement="skeleton_p3", tracker=diag["tracker"],
+    s4_meta.update(refinement="skeleton_p4", tracker=diag["tracker"],
                    task="pick_and_place", events=events, placement=metrics)
     if "camera_quality" not in s4_meta and "camera_inliers" in s2_arrays:
         counts = s2_arrays["camera_inliers"][1:]
@@ -804,6 +814,7 @@ def process_video_stage4(
             "grasp_confidence": confidence,
             "grasp_confidence_raw": raw_confidence,
             "task_state": states,
+            "pre_settle_clearance_m": clearance,
             "pose_source": diag["sources"],
             "pose_inliers": diag["inliers"],
             "obj_pos_world": obj_pos_opt.astype(np.float32),

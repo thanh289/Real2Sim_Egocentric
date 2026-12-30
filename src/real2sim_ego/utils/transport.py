@@ -1,0 +1,144 @@
+"""NB4 transport evidence and independent release checks. SI units internally."""
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+
+def hand_name(confidence):
+    return ("none","left","right","bimanual")[int(confidence[:,0].any())+2*int(confidence[:,1].any())]
+
+
+def select_hands(pos, palms, valid, confidence, fps):
+    """Only suppress a weak contact run when another hand explains transport."""
+    out = confidence.copy()
+    lag = max(1,round(.2*fps))
+    dp = pos[lag:]-pos[:-lag]
+    motion = np.linalg.norm(dp,axis=1)
+    residual = np.linalg.norm(palms[lag:]-palms[:-lag]-dp[:,None],axis=2)
+    usable = valid & (confidence>0)
+    matched = (usable[lag:] & usable[:-lag] & (motion[:,None]>.035)
+               & (residual < .70*motion[:,None]))
+    # Consider separate holds independently so later re-grasps are preserved.
+    for side in (0,1):
+        edges = np.diff(np.r_[0, usable[:,side], 0])
+        for a,b in zip(np.where(edges==1)[0],np.where(edges==-1)[0]):
+            own = matched[a:max(a,b-lag),side].sum()
+            other = matched[max(0,a-2*lag):b+2*lag,1-side].sum()
+            if other>=3 and own<=other*.25 and own<3:
+                out[a:b,side] = 0
+    return out, matched.sum(0).tolist()
+
+
+def classify_events(p, r, confidence, events, asset, fps):
+    """Use bottom clearance after trajectory fitting, before enforcing rest."""
+    from .grasp import support_height
+    clearance = p[:,2]-support_height(r, asset)
+    limit = float(np.clip(.30*min(asset["collision_half_extents"]),.006,.022))
+    count = max(2,round(.13*fps))
+    for e in events:
+        start = e["grasp_frame"]
+        end = e["place_frame"] if e["place_frame"] is not None else len(p)
+        held = confidence[start:end].any(1)
+        z = clearance[start:end]
+        lift = None
+        # Select a sustained ascent into the main carry, not an isolated early bump.
+        strength = np.minimum.reduce([np.where(held[k:k+len(z)-count+1], z[k:k+len(z)-count+1], 0.)
+                                      for k in range(count)]) if len(z)>=count else np.empty(0)
+        peak = int(strength.argmax()) if strength.size else -1
+        first = peak
+        while first>0 and strength[first-1]>limit:
+            first -= 1
+        for i in range(max(0,first),peak+1):
+            # Require a sustained gap and an ascent relative to a prior surface.
+            t = start+i
+            previous = clearance[max(0,t-round(.5*fps)):t]
+            if (held[i:i+count].all() and z[i:i+count].min()>limit
+                    and previous.size and z[i:i+count].max()-previous.min()>.5*limit):
+                lift = t
+                break
+        if lift is not None:
+            e["transport_frame"] = min(lift,e["transport_frame"])
+        displacement = np.linalg.norm(p[start:end,:2]-p[start,:2],axis=1)
+        sliding = (len(z)>0 and displacement.max()>.05 and np.mean(z<.005)>.8)
+        mode = "pick_and_place" if lift is not None else ("sliding" if sliding else "uncertain")
+        e.update(lift_frame=lift, lift_detected=lift is not None, motion_type=mode,
+                 active_hand=hand_name(confidence[start:end]), lift_threshold_mm=limit*1000,
+                 peak_clearance_mm=float(z.max()*1000) if len(z) else None)
+    return clearance
+
+
+def resting_rotation(current, asset):
+    """Align the nearest stable support plane with the table by minimum rotation."""
+    kind = asset["geom_kind"]
+    up = current[2]
+    if kind=="ellipsoid":
+        h = np.asarray(asset["collision_half_extents"])
+        # For spheres or a repeated shortest axis, preserve unconstrained rotation.
+        axis = np.where(np.isclose(h,h.min(),rtol=1e-5),up,0.)
+        if np.linalg.norm(axis)<1e-7:
+            axis = np.eye(3)[h.argmin()]
+        candidates = [axis/np.linalg.norm(axis)]
+    elif kind=="extruded_mesh":
+        import trimesh
+        parts = [trimesh.load_mesh(f).convex_hull for f in asset["collision_mesh_paths"]]
+        center = np.average([m.center_mass for m in parts],axis=0,weights=[m.volume for m in parts])
+        hull = trimesh.util.concatenate(parts).convex_hull
+        # The centre of mass must project inside a supporting triangle.
+        normals = hull.face_normals
+        height = ((hull.triangles[:,0]-center)*normals).sum(1)
+        foot = center+height[:,None]*normals
+        bary = trimesh.triangles.points_to_barycentric(hull.triangles,foot)
+        candidates = -normals[np.all(bary>=-1e-6,axis=1)]
+    else:
+        return current
+    if not len(candidates):
+        return current
+    target = candidates[np.argmax(np.asarray(candidates)@up)]
+    v = current@target
+    turn = np.cross(v,[0.,0.,1.])
+    angle = np.arctan2(np.linalg.norm(turn),v[2])
+    if angle>np.deg2rad(70):
+        return current  # Never hide a large orientation error by flipping the object.
+    return Rotation.from_rotvec(turn*angle/max(np.linalg.norm(turn),1e-10)).as_matrix()@current
+
+
+def release_test(model, pos, quat):
+    """Simulate one second from rest. Hands stay parked, object qpos is never replayed."""
+    import mujoco
+    data = mujoco.MjData(model)
+    data.mocap_pos[:] = [0.,0.,5.]
+    joint = model.joint("object_freejoint").id
+    addr = model.jnt_qposadr[joint]
+    q = data.qpos[addr:addr+7]
+    q[:3] = pos
+    quat = np.asarray(quat,dtype=float)
+    q[3:] = quat/np.linalg.norm(quat)
+    initial = q.copy()
+    data.qvel[:] = 0.
+    peak = peak_angle = 0.
+    steps = max(1,round(1./model.opt.timestep))
+    for i in range(0,steps,5):
+        mujoco.mj_step(model,data,nstep=min(5,steps-i))
+        peak = max(peak,float(np.linalg.norm(q[:2]-initial[:2])*1000))
+        angle = np.rad2deg(2*np.arccos(np.clip(abs(q[3:]@initial[3:]),0.,1.)))
+        peak_angle = max(peak_angle,float(angle))
+    speed = float(np.linalg.norm(data.qvel[:3])*1000)
+    spin = float(np.rad2deg(np.linalg.norm(data.qvel[3:6])))
+    stable = (peak<=15 and peak_angle<=20 and speed<=10 and spin<=15
+              and abs(float(q[2]-initial[2]))<=.005 and data.ncon>0)
+    return dict(physics_stable=bool(stable), physics_settle_drift_mm=peak,
+                physics_settle_rotation_deg=peak_angle, final_speed_mm_s=speed,
+                final_spin_deg_s=spin)
+
+
+def validate_releases(model, arrays, meta):
+    checks = []
+    for event in meta["events"]:
+        t = event["release_frame"]
+        if t is not None:
+            check = release_test(model,arrays["obj_pos_world"][t],arrays["obj_quat_wxyz"][t])
+            checks.append(dict(frame=t,**check))
+    return dict(physics_checks=checks,
+                physics_stable=all(c["physics_stable"] for c in checks) if checks else None,
+                physics_settle_drift_mm=max((c["physics_settle_drift_mm"] for c in checks),default=None),
+                physics_settle_rotation_deg=max((c["physics_settle_rotation_deg"] for c in checks),default=None))
+
