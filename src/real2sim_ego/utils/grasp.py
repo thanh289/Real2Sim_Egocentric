@@ -44,29 +44,34 @@ def surface(kind, half, paths, device):
     return distance
 
 
-def stabilize(pos, rot, active, asset, fps):
-    """Settle a released, nearly stationary object on its support plane."""
-    p, r = pos.copy(), rot.copy()
+def support_height(r, asset):
     h = np.asarray(asset["collision_half_extents"])
     kind = asset["geom_kind"]
     if kind == "extruded_mesh":
         import trimesh
         vertices = np.concatenate([trimesh.load_mesh(f).vertices for f in asset["collision_mesh_paths"]])
+    if kind == "ellipsoid":
+        return np.linalg.norm(r[:,2]*h,axis=1)
+    if kind == "extruded_mesh":
+        return -(r[:,2] @ vertices.T).min(1)
+    if kind == "cylinder":
+        return np.linalg.norm(r[:,2,:2],axis=1)*h[0]+abs(r[:,2,2])*h[2]
+    return abs(r[:,2])@h
+
+
+def stabilize(pos, rot, active, asset, fps, legacy_rest=True):
+    """Settle a released, nearly stationary object on its support plane."""
+    p, r = pos.copy(), rot.copy()
+    h = np.asarray(asset["collision_half_extents"])
     def support():
-        if kind == "ellipsoid":
-            return np.linalg.norm(r[:,2]*h,axis=1)
-        if kind == "extruded_mesh":
-            return -(r[:,2] @ vertices.T).min(1)
-        if kind == "cylinder":
-            return np.linalg.norm(r[:,2,:2],axis=1)*h[0]+abs(r[:,2,2])*h[2]
-        return abs(r[:,2])@h
+        return support_height(r, asset)
     # Limit isolated pose flips in noisy point tracks. Interpolate rotations on SO(3).
     for t in range(1,len(r)):
         rel = Rotation.from_matrix(r[t-1].T@r[t]).as_rotvec()
         limit = np.deg2rad(270)/max(fps,1.)
         if np.linalg.norm(rel)>limit:
             r[t] = r[t-1]@Rotation.from_rotvec(rel*limit/np.linalg.norm(rel)).as_matrix()
-    contact = active.any(1)
+    contact = active.any(1) if legacy_rest else np.ones(len(p), bool)
     window = max(3,round(.27*fps))
     # Never flatten a free-flight interval, a moving object, or a brief dropout.
     for start in np.flatnonzero(contact[:-1] & ~contact[1:])+1:
@@ -130,8 +135,14 @@ def refine(joints, valid, confidence, pos, rot, asset, device, steps=100):
                 continue
             sign = np.sign(center[axis])
             normals[start:end,axis] = sign
-            depth = sign*reference[start:end,:,axis]
-            reference[start:end,:,axis] += sign*np.maximum(0.,half[axis]+.008-depth.min(1))[:,None]
+            # Keep the palm outside. Tips can pass above the rim.
+            depth = sign*reference[start:end,PALM,axis]
+            reference[start:end,:,axis] += sign*np.maximum(0.,half[axis]+.008-depth.mean(1))[:,None]
+        # Keep the initialization close to the observed wrist, even after
+        # several consecutive frames of inconsistent wall assignments.
+        delta = reference[:,:1]-local[:,:1]
+        reference = local + delta / np.maximum(1.,np.linalg.norm(delta,axis=-1,keepdims=True)/.04)
+        original_wrist = tensor(local[:,0])
         outward = tensor(normals)
         wall_at = (outward.abs()*tensor(half)).sum(-1)
     ref = tensor(reference)
@@ -181,6 +192,7 @@ def refine(joints, valid, confidence, pos, rot, asset, device, steps=100):
                 stay = (target[t]-target[t-1]).norm(dim=-1,keepdim=True)<.045
                 target[t] = torch.where(stay, .85*target[t-1]+.15*target[t],target[t])
                 normal[t] = torch.where(stay,normal[t-1],normal[t])
+    contact_weight = 8 if kind == 'open_box' else 4
     for k in range(steps):
         opt.zero_grad()
         hand = pose()
@@ -204,7 +216,9 @@ def refine(joints, valid, confidence, pos, rot, asset, device, steps=100):
         z = (hand*R[:,None,2]).sum(-1)+p[:,2,None]
         table = (radii-z).relu().square().amax(1)
         prior = (hand-ref).square().mean((1,2)) + .00008*angles.square().mean((1,2))
-        loss = (65*collision+35*table+mask*(4*contact+.45*align)+prior).mean()
+        if kind == "open_box":
+            prior = prior + 4*(hand[:,0]-original_wrist).norm(dim=-1).sub(.055).relu().square()
+        loss = (65*collision+35*table+mask*(contact_weight*contact+.45*align)+prior).mean()
         if n>1:
             slip = (tips[1:]-tips[:-1]).square().mean((1,2))
             smooth = (shift[1:]-shift[:-1]).square().mean((1,2))

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from real2sim_ego.utils.interaction import classify
+from real2sim_ego.utils.placement import segment, settle, report
 from real2sim_ego.utils.grasp import surface, stabilize, refine
 from dataclasses import asdict
 from pathlib import Path
@@ -96,19 +97,26 @@ def track_points_2d_spatracker_or_flow(
     backend: str,
     model_id: str,
     device: str,
+    diagnostics=None, rgbd=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Track `N` seed pixels across `T` frames, returning `(tracks_uv [T, N, 2], vis_mask [T, N])`."""
     T = frames_rgb.shape[0]
     N = seed_uv_0.shape[0]
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics["tracker"] = "none"
     if N == 0:
         return np.zeros((T, 0, 2), dtype=np.float32), np.zeros((T, 0), dtype=bool)
 
     if backend == "spatracker_v2":
         try:
-            return _run_spatracker_v2_2d(frames_rgb, seed_uv_0, obj_masks, hand_union_masks, model_id, device)
+            out = _run_spatracker_v2_2d(frames_rgb, seed_uv_0, obj_masks, hand_union_masks, model_id, device, rgbd)
+            diagnostics["tracker"] = backend
+            return out
         except Exception as exc:
             print(f"[Stage 4] SpaTrackerV2 unavailable ({type(exc).__name__}: {exc}); falling back to `flow_moge` 3D point tracker.")
 
+    diagnostics["tracker"] = "flow_moge"
     return _run_lk_flow_tracker(frames_rgb, seed_uv_0, obj_masks, hand_union_masks)
 
 
@@ -119,33 +127,40 @@ def _run_spatracker_v2_2d(
     hand_union_masks: np.ndarray,
     model_id: str,
     device: str,
+    rgbd,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run `Yuxihenry/SpatialTrackerV2-Offline` on `(T, H, W, 3)` video with Frame-0 seed queries."""
     import torch
 
-    try:
-        from models.SpaTrackV2.models.predictor import Predictor  # type: ignore
-    except ImportError:
-        from predictor import Predictor  # type: ignore
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[3] / "third_party" / "SpaTrackerV2"
+    if root.is_dir() and str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from models.SpaTrackV2.models.predictor import Predictor
 
-    model = Predictor.from_pretrained(model_id).to(device).eval()
-    video_t = (
-        torch.from_numpy(frames_rgb.astype(np.float32))
-        .permute(0, 3, 1, 2)[None]
-        .to(device)
-    )  # (1, T, 3, H, W)
-    queries = np.concatenate([np.zeros((seed_uv_0.shape[0], 1), dtype=np.float32), seed_uv_0], axis=-1)
-    queries_t = torch.from_numpy(queries)[None].to(device)  # (1, N, 3) -> (t=0, u, v)
-
-    with torch.no_grad():
-        pred = model(video_t, queries=queries_t)
-
-    if isinstance(pred, dict):
-        tracks = pred.get("tracks", pred.get("pred_tracks"))[0, ..., :2].float().cpu().numpy()
-        vis = pred.get("visibility", pred.get("pred_visibility"))[0].bool().cpu().numpy()
-    else:
-        tracks = pred[0][0, ..., :2].float().cpu().numpy()
-        vis = pred[1][0].bool().cpu().numpy()
+    # Upstream Predictor.to mutates the module and does not return self.
+    # Its stream code uses .cuda() internally, so select the shard's GPU.
+    with torch.cuda.device(device), torch.no_grad():
+        model = Predictor.from_pretrained(model_id)
+        model.eval()
+        model.to(device)
+        video = torch.from_numpy(np.ascontiguousarray(frames_rgb)).permute(0,3,1,2).float()
+        queries = np.column_stack((np.zeros(len(seed_uv_0)),seed_uv_0)).astype(np.float32)
+        depth, intrinsics, poses, valid = rgbd
+        valid = valid & np.isfinite(depth) & (depth>0)
+        if not valid.any():
+            raise ValueError("No usable RGB-D measurements")
+        filled = np.where(valid,depth,np.median(depth[valid])).astype(np.float32)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
+            pred = model(video, queries=queries, depth=filled, intrs=intrinsics,
+                         extrs=poses, unc_metric=valid, fps=1, full_point=False,
+                         query_no_BA=True, fixed_cam=False, stage=1, iters_track=4,
+                         support_frame=len(video)-1, replace_ratio=.2)
+        tracks = pred[5][...,:2].float().cpu().numpy()
+        vis = pred[6].reshape(len(video),len(queries)).float().cpu().numpy() > .5
+        if tracks.shape != (*vis.shape,2) or not np.isfinite(tracks).all():
+            raise ValueError("Invalid SpaTrackerV2 tracks")
 
     # Reject points currently occluded by hand mask or outside dilated SAM 2 object mask
     H, W = obj_masks.shape[1:]
@@ -153,6 +168,8 @@ def _run_spatracker_v2_2d(
         u = np.clip(np.rint(tracks[t, :, 0]).astype(int), 0, W - 1)
         v = np.clip(np.rint(tracks[t, :, 1]).astype(int), 0, H - 1)
         vis[t] = vis[t] & obj_masks[t, v, u] & (~hand_union_masks[t, v, u])
+    if len(vis)>1 and not vis[1:].any():
+        raise ValueError("SpaTracker returned no visible tracks")
     return tracks, vis
 
 
@@ -277,7 +294,7 @@ def estimate_object_6dof_trajectory(
     right_valid: Optional[np.ndarray] = None,
     ransac_thresh_m: float = 0.020,
     ransac_iters: int = 250,
-    hand_contact=None,
+    hand_contact=None, diagnostics=None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Solve `(T, 3)` object positions and `(T, 3, 3)` rotations in table world coordinates.
 
@@ -290,6 +307,11 @@ def estimate_object_6dof_trajectory(
     rot_traj = np.repeat(asset.rot_world_0[None, :, :], T, axis=0).astype(np.float64)
     pose_valid = np.zeros(T, dtype=bool)
     pose_valid[0] = True
+    sources = np.full(T, "interpolated", dtype="<U16")
+    sources[0] = "initial"
+    counts = np.zeros(T, np.int32)
+    if diagnostics is not None:
+        diagnostics.update(sources=sources, inliers=counts)
 
     if tracks_uv.shape[1] >= 3:
         pts_w_0, ok_0 = backproject_pixels_to_world(
@@ -327,7 +349,9 @@ def estimate_object_6dof_trajectory(
                     num_iters=ransac_iters,
                     rng_seed=t,
                 )
-                if np.count_nonzero(inliers) >= 5:
+                counts[t] = np.count_nonzero(inliers)
+                if counts[t] >= 5:
+                    sources[t] = "kabsch"
                     rot_traj[t] = R_t
                     pos_traj[t] = p_t
                     pose_valid[t] = True
@@ -354,6 +378,7 @@ def estimate_object_6dof_trajectory(
                     med_surf = np.median(pts_w[ok_c], axis=0)
                     # Surface top is roughly +0.45*hz higher than geometric body center
                     med_surf[2] = max(asset.collision_half_extents[2], med_surf[2] - 0.45 * asset.collision_half_extents[2])
+                    sources[t] = "mask_centroid"
                     pos_traj[t] = med_surf
                     rot_traj[t] = rot_traj[t - 1]
                     pose_valid[t] = True
@@ -393,13 +418,18 @@ def estimate_object_6dof_trajectory(
                     if grasp_side is None and pc_prev is not None:
                         grasp_side = active_s
                         grasp_offset = pos_traj[t - 1] - pc_prev
+                    sources[t] = "hand_transport"
                     pos_traj[t] = pc_now + grasp_offset
                     rot_traj[t] = rot_traj[t - 1]
                     pose_valid[t] = True
 
     # Smoothly interpolate any remaining dropped frames via linear translation + SLERP
     valid_idx = np.where(pose_valid)[0]
-    if valid_idx.size >= 2 and valid_idx.size < T:
+    if valid_idx.size == 1:
+        pos_traj[:] = pos_traj[0]
+        rot_traj[:] = rot_traj[0]
+        sources[1:] = "initial_hold"
+    elif valid_idx.size < T:
         all_t = np.arange(T)
         for c in range(3):
             pos_traj[:, c] = np.interp(all_t, valid_idx, pos_traj[valid_idx, c])
@@ -407,6 +437,13 @@ def estimate_object_6dof_trajectory(
         slerp = Slerp(valid_idx, Rotation.from_matrix(rot_traj[valid_idx]))
         rot_traj = slerp(clamped_t).as_matrix()
 
+    # A measured centroid constrains translation only. Bridge short rotation
+    # dropouts between two rigid fits, never extrapolate through a long hold.
+    measured = np.flatnonzero(sources == "kabsch")
+    for start, stop in zip(measured[:-1], measured[1:]):
+        if 1 < stop-start <= 5:
+            keys = Rotation.from_matrix(rot_traj[[start,stop]])
+            rot_traj[start+1:stop] = Slerp([start,stop], keys)(np.arange(start+1,stop)).as_matrix()
     return pos_traj, rot_traj, pose_valid
 
 
@@ -655,13 +692,15 @@ def process_video_stage4(
     r_valid = s3_arrays["right_valid"].astype(bool)
 
     seed_uv_0 = sample_seed_pixels_in_mask(obj_masks[0], valid_depth[0], max_points=scfg.max_track_points)
+    diag = {}
     tracks_uv, vis_2d = track_points_2d_spatracker_or_flow(
         frames_rgb=frames_rgb,
         seed_uv_0=seed_uv_0,
         obj_masks=obj_masks,
         hand_union_masks=hand_union,
         backend=scfg.tracker_backend,
-        model_id=scfg.spatracker_model_id,
+        model_id=scfg.spatracker_model_id, diagnostics=diag,
+        rgbd=(depth_maps,intrinsics_px,T_world_from_cam,valid_depth),
         device=device,
     )
 
@@ -681,7 +720,7 @@ def process_video_stage4(
         right_valid=r_valid,
         ransac_thresh_m=scfg.kabsch_ransac_thresh_m,
         ransac_iters=scfg.kabsch_ransac_iters,
-        hand_contact=s2_arrays.get("hand_contact"),
+        hand_contact=s2_arrays.get("hand_contact"), diagnostics=diag,
     )
 
     flags = s2_arrays.get("hand_contact")
@@ -690,6 +729,14 @@ def process_video_stage4(
     confidence = np.column_stack([
         classify(j, valid, obj_pos_raw, obj_masks, flags[:,i].astype(bool), T_world_from_cam, intrinsics_px)
         for i,(j,valid) in enumerate(((l_joints_raw,l_valid),(r_joints_raw,r_valid)))])
+    fps = float(s2_meta["fps"])
+    palms = np.stack([j[:,[0,5,9,13,17]].mean(1) for j in (l_joints_raw,r_joints_raw)],1)
+    raw_confidence = confidence
+    confidence, states, supported, events = segment(
+        obj_pos_raw, raw_confidence, palms, np.column_stack([l_valid,r_valid]),
+        asset.collision_half_extents, asset.geom_kind, fps,
+        np.isin(diag["sources"],["kabsch","mask_centroid"]))
+    tqdm.write(f"[P3] {vid_path.stem} tracker={diag['tracker']} events={events}")
     tqdm.write(f"[Grasp] {vid_path.stem} supported L/R={(confidence>0).sum(0).tolist()} "
                f"depth recovery={(confidence==1).sum(0).tolist()}")
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
@@ -722,7 +769,9 @@ def process_video_stage4(
     asset_dict["visual_half_extents"] = asset.visual_half_extents.tolist()
     asset_dict["collision_half_extents"] = asset.collision_half_extents.tolist()
 
-    obj_pos_opt, obj_rot = stabilize(obj_pos_opt, obj_rot, confidence, asset_dict, s2_meta["fps"])
+    obj_pos_opt, obj_rot = stabilize(obj_pos_opt, obj_rot, confidence, asset_dict, fps, legacy_rest=False)
+    settle(obj_pos_opt, obj_rot, obj_pos_raw, supported, events, asset_dict)
+    metrics = report(obj_pos_opt, obj_rot, obj_pos_raw, events, asset_dict, diag["sources"])
     obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
     left_pre, right_pre = l_joints_opt, r_joints_opt
     l_joints_opt = refine(left_pre, l_valid, confidence[:,0], obj_pos_opt, obj_rot,
@@ -730,7 +779,8 @@ def process_video_stage4(
     r_joints_opt = refine(right_pre, r_valid, confidence[:,1], obj_pos_opt, obj_rot,
                           asset_dict, device, scfg.refine_steps)
     s4_meta = dict(s2_meta)
-    s4_meta["refinement"] = "skeleton_p2"
+    s4_meta.update(refinement="skeleton_p3", tracker=diag["tracker"],
+                   task="pick_and_place", events=events, placement=metrics)
     if "camera_quality" not in s4_meta and "camera_inliers" in s2_arrays:
         counts = s2_arrays["camera_inliers"][1:]
         s4_meta["camera_quality"] = dict(method=s2_meta.get("camera_method"),
@@ -752,6 +802,10 @@ def process_video_stage4(
             "obj_rot_world_raw": raw_rot,
             "object_translation_delta": obj_pos_opt-obj_pos_raw,
             "grasp_confidence": confidence,
+            "grasp_confidence_raw": raw_confidence,
+            "task_state": states,
+            "pose_source": diag["sources"],
+            "pose_inliers": diag["inliers"],
             "obj_pos_world": obj_pos_opt.astype(np.float32),
             "obj_quat_wxyz": obj_quat_wxyz.astype(np.float32),
             "obj_rot_world": obj_rot.astype(np.float32),
