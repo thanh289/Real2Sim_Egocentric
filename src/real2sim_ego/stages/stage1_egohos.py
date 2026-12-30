@@ -18,6 +18,7 @@ from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 from tqdm import tqdm
+from real2sim_ego.batch import run_batch
 
 from real2sim_ego.config import load_config
 from real2sim_ego.io_schema import save_stage_npz
@@ -294,18 +295,14 @@ def main() -> None:
 
     cfg = load_config(args.config)
     videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
-    if not videos:
-        print(f"[Stage 1] No videos found in {args.video_dir} for shard {args.shard_id}/{args.num_shards}.")
-        return
-
     adapter: Optional[EgoHOSAdapter] = None
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    for vid in tqdm(videos, desc=f"Stage1 EgoHOS (shard {args.shard_id})"):
+    def process(vid, row):
+        nonlocal adapter
         out_npz = out_root / f"{vid.stem}.npz"
-        if out_npz.exists() and not args.overwrite:
-            continue
+
         if adapter is None:
             adapter = EgoHOSAdapter(args.egohos_dir, device=args.device)
         meta = process_video_stage1(
@@ -319,6 +316,8 @@ def main() -> None:
         )
         status = "OK" if meta["has_valid_contact"] else "NO_CONTACT"
         tqdm.write(f"[Stage 1] {vid.name}: {status} (contact_frame={meta['contact_frame_idx']})")
+
+    run_batch(videos, process, 1, args, out_root)
 
 
 if __name__ == "__main__":

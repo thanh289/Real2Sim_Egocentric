@@ -21,6 +21,7 @@ from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 from tqdm import tqdm
+from real2sim_ego.batch import run_batch
 
 from real2sim_ego.config import PipelineConfig, load_config
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
@@ -393,11 +394,13 @@ def main() -> None:
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    for vid in tqdm(videos, desc=f"Stage2 SAM2+MoGe2 (shard {args.shard_id})"):
+    def process(vid, row):
         s1_path = Path(args.stage1_dir) / f"{vid.stem}.npz"
         out_npz = out_root / f"{vid.stem}.npz"
-        if not s1_path.exists() or (out_npz.exists() and not args.overwrite):
-            continue
+        for required in (s1_path,):
+            if not required.is_file():
+                row.update(status="MISSING_INPUT", reason=str(required))
+                return
 
         s1_arrays, s1_meta = load_stage_npz(s1_path)
         has_any_hand = (
@@ -406,7 +409,8 @@ def main() -> None:
         )
         if not has_any_hand and not s1_meta.get("has_valid_contact", False):
             tqdm.write(f"[Stage 2] Skipping {vid.name} (no hands detected in Stage 1).")
-            continue
+            row.update(status="NO_VALID_HAND", reason="No Stage 1 detection")
+            return
 
         frames_rgb, eff_fps, _ = read_video_frames(
             vid, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
@@ -558,6 +562,8 @@ def main() -> None:
             f"neg={len(s2_meta['frame0_prompt_neg_xy'])} peak={s2_meta['frame0_prompt_peak']:.3f} -> "
             f"{s2_meta['frame0_obj_point_count']} clean frame-0 3D pts."
         )
+
+    run_batch(videos, process, 2, args, out_root)
 
 
 if __name__ == "__main__":

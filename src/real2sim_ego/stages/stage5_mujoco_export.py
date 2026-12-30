@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from tqdm import tqdm
+from real2sim_ego.batch import run_batch
 
 from real2sim_ego.utils.hand_skin import visual_model, update_surface
 from real2sim_ego.config import PipelineConfig, load_config
@@ -643,7 +644,7 @@ def export_batch_stage5(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     report: Dict[str, Any] = {"accepted": [], "rejected": {}}
-    for s4_npz in tqdm(s4_files, desc="Stage5 MuJoCo Export + Auto-Filter"):
+    def process(s4_npz, row):
         arrays, meta = load_stage_npz(s4_npz)
         vid_name = str(meta.get("video_name", s4_npz.stem))
 
@@ -669,11 +670,9 @@ def export_batch_stage5(
 
         if accepted:
             scene_dir = out_dir / vid_name
-            report["accepted"].append(vid_name)
         else:
             # Still export rejected clips under `_rejected/` so we can visually inspect failure modes!
             scene_dir = out_dir / "_rejected" / vid_name
-            report["rejected"][vid_name] = reasons
 
         scene_dir.mkdir(parents=True, exist_ok=True)
 
@@ -746,7 +745,7 @@ def export_batch_stage5(
                 lm = unpack_bool_masks(s2_arr["left_masks_packed"], width=w_m)
                 rm = unpack_bool_masks(s2_arr["right_masks_packed"], width=w_m)
 
-            render_headless_preview_mp4(
+            row["preview"] = render_headless_preview_mp4(
                 xml_path=xml_path,
                 s4_arrays=arrays,
                 fps=float(meta.get("fps", 15.0)),
@@ -761,10 +760,15 @@ def export_batch_stage5(
             )
 
         if accepted:
+            report["accepted"].append(vid_name)
             tqdm.write(f"[Stage 5] ACCEPTED {vid_name} (kind={meta['asset']['geom_kind']}) -> {xml_path}")
         else:
+            report["rejected"][vid_name] = reasons
             tqdm.write(f"[Stage 5] REJECTED {vid_name}: {', '.join(reasons)} (audit preview in _rejected/)")
 
+    run_batch(s4_files, process, 5, None, out_dir)
+    batch = json.loads((out_dir / "stage5_report.json").read_text(encoding="utf8"))
+    report["failed"] = {r["video"]:r["reason"] for r in batch["clips"] if r["status"] != "OK"}
     report_path = out_dir / "batch_filter_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return report
@@ -801,7 +805,7 @@ def main() -> None:
         stage2_dir=Path(args.stage2_dir) if args.stage2_dir else None,
     )
     print(
-        f"[Stage 5 Summary] Accepted: {len(report['accepted'])} | Rejected: {len(report['rejected'])}"
+        f"[Stage 5 Summary] Accepted: {len(report['accepted'])} | Rejected: {len(report['rejected'])} | Failed: {len(report['failed'])}"
     )
 
 

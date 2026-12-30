@@ -19,7 +19,15 @@ def save_stage_npz(out_path: str | Path, arrays: Dict[str, np.ndarray], meta: Di
     payload: Dict[str, Any] = dict(arrays)
     if meta is not None:
         payload["__meta_json__"] = np.array(json.dumps(meta, ensure_ascii=False))
-    np.savez_compressed(out_path, **payload)
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=out_path.parent, suffix=".partial", delete=False) as fp:
+        tmp = Path(fp.name)
+    try:
+        with tmp.open("wb") as fp:
+            np.savez_compressed(fp, **payload)
+        tmp.replace(out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return out_path
 
 

@@ -29,6 +29,7 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
+from real2sim_ego.batch import run_batch
 
 from real2sim_ego.config import PipelineConfig, load_config
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
@@ -941,12 +942,14 @@ def main() -> None:
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    for vid in tqdm(videos, desc=f"Stage4 Asset+Track+Opt (shard {args.shard_id})"):
+    def process(vid, row):
         s2_path = Path(args.stage2_dir) / f"{vid.stem}.npz"
         s3_path = Path(args.stage3_dir) / f"{vid.stem}.npz"
         out_npz = out_root / f"{vid.stem}.npz"
-        if not s2_path.exists() or not s3_path.exists() or (out_npz.exists() and not args.overwrite):
-            continue
+        for required in (s2_path, s3_path):
+            if not required.is_file():
+                row.update(status="MISSING_INPUT", reason=str(required))
+                return
 
         mesh_dir = out_root / "meshes" / vid.stem
         meta = process_video_stage4(
@@ -962,6 +965,8 @@ def main() -> None:
             f"[Stage 4] {vid.name}: asset={meta['asset']['geom_kind']} "
             f"(valid_pose={meta['valid_pose_ratio']*100:.1f}%)."
         )
+
+    run_batch(videos, process, 4, args, out_root)
 
 
 if __name__ == "__main__":

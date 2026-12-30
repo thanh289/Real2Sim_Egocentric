@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -20,6 +21,7 @@ import cv2
 import numpy as np
 from scipy.signal import savgol_filter
 from tqdm import tqdm
+from real2sim_ego.batch import run_batch, NoValidHand
 
 # Python 3.12/3.13 + NumPy 2.x compatibility shim for legacy MANO `.pkl` files loaded via chumpy
 if not hasattr(inspect, "getargspec"):
@@ -60,11 +62,11 @@ def run_hawor_camera_space(
     `frame_ck[img_i]` directly from `hawor_motion_estimation`.
     """
     import os
-    import shutil
     import types
     from argparse import Namespace
     import torch
 
+    tmp_video_path = tmp_video_path.resolve()
     write_mp4(tmp_video_path, list(frames_rgb), fps=fps)
     hawor_repo_dir = hawor_repo_dir.resolve()
     if str(hawor_repo_dir) not in sys.path:
@@ -179,12 +181,12 @@ def run_hawor_camera_space(
             vis_mode="world",  # Skips PyTorch3D cam-view rendering inside hawor_motion_estimation!
         )
         start_idx, end_idx, seq_folder, _ = detect_track_video(hawor_args)
-        seq_folder_path = Path(seq_folder)
+        seq_folder_path = Path(seq_folder).resolve()
         frame_chunks_all, _ = hawor_motion_estimation(hawor_args, start_idx, end_idx, seq_folder)
         hawor_n_frames = max(1, int(end_idx) - int(start_idx))
         # Primary extraction: exact 3D MANO meshes captured directly at `frame_ck[img_i]` from HaWoR!
         if _HAWOR_CAPTURED_FRAMES:
-            return _extract_from_captured_render(
+            captured = _extract_from_captured_render(
                 captured_frames=list(_HAWOR_CAPTURED_FRAMES),
                 captured_faces=_HAWOR_CAPTURED_FACES[0] if _HAWOR_CAPTURED_FACES else np.zeros((0, 3), dtype=np.int32),
                 hawor_repo_dir=hawor_repo_dir,
@@ -195,6 +197,15 @@ def run_hawor_camera_space(
                 right_masks_2d=right_masks_2d,
             )
 
+            if any(captured[side+"_valid"].any() for side in ("left","right")):
+                return captured
+
+        # Official HaWoR returns lists of frame IDs, not vertices. Native
+        # camera-space JSON is the authoritative fallback for this format.
+        if isinstance(frame_chunks_all, dict) and not any(
+                isinstance(v, dict) for v in frame_chunks_all.values()):
+            return _recover_cam_space(seq_folder_path, hawor_repo_dir, frame_chunks_all,
+                                      hawor_n_frames, frames_rgb.shape[0])
         parsed = _standardize_hand_dict(
             frame_chunks_all,
             num_frames=frames_rgb.shape[0],
@@ -203,40 +214,74 @@ def run_hawor_camera_space(
         )
         if np.any(parsed["left_valid"]) or np.any(parsed["right_valid"]):
             return parsed
-        return _parse_hawor_output_cache(seq_folder_path, tmp_video_path.stem, num_frames=frames_rgb.shape[0])
+        return _recover_cam_space(seq_folder_path, hawor_repo_dir, frame_chunks_all,
+                                  hawor_n_frames, frames_rgb.shape[0])
     finally:
         torch.load = orig_torch_load  # type: ignore[assignment]
         os.chdir(orig_cwd)
-        if seq_folder_path is not None and seq_folder_path.exists():
-            shutil.rmtree(seq_folder_path, ignore_errors=True)
+        _HAWOR_CAPTURED_FRAMES.clear()
+        _HAWOR_CAPTURED_FACES.clear()
 
 
-def _parse_hawor_output_cache(hawor_repo_dir: Path, seq_stem: str, num_frames: int) -> Dict[str, np.ndarray]:
-    """Load camera-space left/right hand vertices `(T, 778, 3)` and joints `(T, 21, 3)` from HaWoR cache."""
-    import pickle
+def _recover_cam_space(seq, repo, chunks, src_frames, target_frames):
+    """HaWoR stores per-hand MANO parameters in cam_space/{0,1}/first_last.json."""
+    import json
+    import torch
 
-    candidates = sorted(hawor_repo_dir.rglob(f"*{seq_stem}*"))
-    data_files = [p for p in candidates if p.suffix in (".pkl", ".npz", ".npy", ".pt")]
-    if not data_files:
-        raise FileNotFoundError(
-            f"HaWoR finished but no output `.pkl`/`.npz`/`.pt` found matching *{seq_stem}* under {hawor_repo_dir}."
-        )
+    paths = sorted((seq/"cam_space").glob("*/*.json"))
+    if not paths:
+        if isinstance(chunks, dict) and any(len(v) for v in chunks.values()):
+            raise ValueError("HaWoR returned tracks but no MANO capture or cam_space JSON")
+        raise NoValidHand(f"No HaWoR hand track or cam_space JSON ({src_frames} frames)")
 
-    raw = None
-    for df in data_files:
-        if df.suffix == ".pkl":
-            with open(df, "rb") as f:
-                raw = pickle.load(f)
-            break
-        elif df.suffix == ".npz":
-            raw = dict(np.load(df, allow_pickle=True))
-            break
-        elif df.suffix == ".pt":
-            import torch
-            raw = torch.load(df, map_location="cpu")
-            break
-
-    return _standardize_hand_dict(raw, num_frames=num_frames)
+    from scripts.scripts_test_video.hawor_video import (
+        get_mano_faces, rotation_matrix_to_angle_axis, run_mano, run_mano_left,
+    )
+    out = {}
+    faces = np.asarray(get_mano_faces(), dtype=np.int32)
+    for idx, side, decode, model_path in (
+        (0, "left", run_mano_left, "_DATA/data_left/mano_left/MANO_LEFT.pkl"),
+        (1, "right", run_mano, "_DATA/data/mano/MANO_RIGHT.pkl"),
+    ):
+        verts = np.zeros((src_frames,778,3), np.float32)
+        valid = np.zeros(src_frames, bool)
+        for path in paths:
+            if path.parent.name != str(idx):
+                continue
+            first, last = map(int, path.stem.split("_"))
+            ids = np.arange(first, last+1)
+            # The JSON filename only encodes the endpoints of a chunk.
+            for chunk in chunks.get(idx, []) if isinstance(chunks, dict) else []:
+                if len(chunk) and chunk[0] == first and chunk[-1] == last:
+                    ids = np.asarray(chunk, dtype=int)
+                    break
+            if not len(ids) or ids.min() < 0 or ids.max() >= src_frames or (np.diff(ids) <= 0).any():
+                raise ValueError(f"Invalid HaWoR frame range in {path.name}")
+            raw = json.loads(path.read_text(encoding="utf8"))
+            trans, root, pose, betas = [torch.as_tensor(raw["init_"+k], dtype=torch.float32)
+                                        for k in ("trans","root_orient","hand_pose","betas")]
+            if trans.shape != (1,len(ids),3):
+                raise ValueError(f"HaWoR chunk length mismatch in {path.name}")
+            with torch.no_grad():
+                result = decode(trans, rotation_matrix_to_angle_axis(root),
+                                rotation_matrix_to_angle_axis(pose), betas=betas)
+                values = result["vertices"][0].detach().cpu().numpy()
+            verts[ids] = values
+            valid[ids] = np.isfinite(values).all((1,2)) & (np.ptp(values,axis=1).max(1) > 1e-5)
+        verts[~valid] = 0
+        v = _resample_time(verts, target_frames)
+        out[side+"_verts_cam"] = v
+        out[side+"_valid"] = _resample_time(valid, target_frames)
+        out["faces_"+side] = faces if idx else faces[:,[0,2,1]]
+        if valid.any() and not (repo/model_path).is_file():
+            raise FileNotFoundError(model_path)
+        out[side+"_joints_cam"] = (_mano_verts_to_21_joints(v, repo/model_path) if valid.any()
+                                    else np.zeros((target_frames,21,3), np.float32))
+    if not any(out[s+"_valid"].any() for s in ("left","right")):
+        raise NoValidHand("No usable hand after decoding cam_space JSON")
+    print(f"[HaWoR] Recovered {len(paths)} cam_space JSON chunks for {seq.name}")
+    out["source"] = "cam_space_json"
+    return out
 
 
 def _mano_verts_to_21_joints(verts: np.ndarray, mano_pkl_path: Path) -> np.ndarray:
@@ -310,7 +355,7 @@ def _extract_from_captured_render(
         for h in range(v_hands.shape[0]):
             v_h = v_hands[h]  # (778, 3) guaranteed!
             c_h = c_hands[h]  # (3,) per-hand RGB color guaranteed!
-            if np.linalg.norm(v_h.mean(axis=0)) < 1e-5:
+            if not np.isfinite(v_h).all() or np.linalg.norm(v_h.mean(axis=0)) < 1e-5:
                 continue
 
             # Determine left vs right by 2D projection overlap with Stage-2 SAM2/EgoHOS left/right hand masks!
@@ -532,11 +577,13 @@ def main() -> None:
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    for vid in tqdm(videos, desc=f"Stage3 Hands [{backend}] (shard {args.shard_id})"):
+    def process(vid, row):
         s2_path = Path(args.stage2_dir) / f"{vid.stem}.npz"
         out_npz = out_root / f"{vid.stem}.npz"
-        if not s2_path.exists() or (out_npz.exists() and not args.overwrite):
-            continue
+        for required in (s2_path,):
+            if not required.is_file():
+                row.update(status="MISSING_INPUT", reason=str(required))
+                return
 
         s2_arrays, s2_meta = load_stage_npz(s2_path)
         W = int(s2_meta["width"])
@@ -551,9 +598,14 @@ def main() -> None:
         T_world_from_cam = s2_arrays["T_world_from_cam"].astype(np.float64)
         focal_px = float(np.median(s2_arrays["intrinsics_px"][:, 0, 0]))
 
+        row.update(frames=len(frames_rgb), seconds=round(len(frames_rgb)/eff_fps, 3))
+        if len(frames_rgb) < eff_fps:
+            row["warning"] = "SHORT_CLIP"
+            tqdm.write(f"[Stage 3] SHORT_CLIP {vid.name} ({len(frames_rgb)} frames)")
         if backend == "hawor":
-            tmp_mp4 = out_root / f"_tmp_{vid.stem}.mp4"
-            try:
+            # Isolate HaWoR's filename-based caches, even after an interrupted run.
+            with tempfile.TemporaryDirectory(prefix="nb3-hawor-") as scratch:
+                tmp_mp4 = Path(scratch) / "clip.mp4"
                 hand_cam = run_hawor_camera_space(
                     frames_rgb,
                     fps=eff_fps,
@@ -564,8 +616,6 @@ def main() -> None:
                     left_masks_2d=left_masks,
                     right_masks_2d=right_masks,
                 )
-            finally:
-                tmp_mp4.unlink(missing_ok=True)
         else:
             hand_cam = run_wilor_fallback(
                 frames_rgb,
@@ -576,6 +626,17 @@ def main() -> None:
                 device=args.device,
             )
 
+        for side in ("left","right"):
+            valid = hand_cam[side+"_valid"].astype(bool)
+            for key in ("joints_cam","verts_cam"):
+                values = hand_cam[side+"_"+key]
+                valid &= np.isfinite(values).all((1,2))
+            hand_cam[side+"_valid"] = valid
+            for key in ("joints_cam","verts_cam"):
+                hand_cam[side+"_"+key][~valid] = 0
+        if not (hand_cam["left_valid"].any() or hand_cam["right_valid"].any()):
+            raise NoValidHand("No finite 3D hand track")
+        row["source"] = hand_cam.get("source", backend)
         diagnostics = {"left": {}, "right": {}}
         l_verts_w, l_joints_w = align_cam_hand_to_moge_table(
             hand_cam["left_verts_cam"],
@@ -610,6 +671,7 @@ def main() -> None:
             s3_meta["hand_alignment"][side] = info
             tqdm.write(f"[HandDepth] {vid.stem} {side}: {info}")
         s3_meta["hand_backend"] = backend
+        s3_meta["hand_source"] = row["source"]
         s3_meta["left_valid_frames"] = int(np.count_nonzero(hand_cam["left_valid"]))
         s3_meta["right_valid_frames"] = int(np.count_nonzero(hand_cam["right_valid"]))
 
@@ -633,6 +695,8 @@ def main() -> None:
             f"[Stage 3] {vid.name}: aligned hands to z=0 table "
             f"(L={s3_meta['left_valid_frames']}f, R={s3_meta['right_valid_frames']}f)."
         )
+
+    run_batch(videos, process, 3, args, out_root)
 
 
 if __name__ == "__main__":
