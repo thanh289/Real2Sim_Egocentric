@@ -525,7 +525,7 @@ def contact_quality(xml_path, arrays, meta, cfg):
         quality.update(meta["placement"], tracker=meta["tracker"], events=meta["events"])
         if meta["placement"]["placement_success"] is False:
             reasons.append("unstable_placement")
-    if meta.get("refinement") in ("skeleton_p4","skeleton_p41"):
+    if meta.get("refinement") in ("skeleton_p4","skeleton_p41","skeleton_p50"):
         from real2sim_ego.utils.transport import validate_releases
         physics = validate_releases(model, arrays, meta)
         placement = dict(meta["placement"], **physics)
@@ -539,6 +539,11 @@ def contact_quality(xml_path, arrays, meta, cfg):
             reasons.append("no_confirmed_lift")
         meta["placement"] = placement
         quality.update(placement, version=4.1)
+        if meta.get("refinement")=="skeleton_p50":
+            from real2sim_ego.utils.motion_quality import hand_motion
+            quality.update(version=5, requested_tracker=meta.get("requested_tracker"),
+                           spa_attempts=meta.get("spa_attempts",[]),
+                           motion=hand_motion(arrays,meta["events"],float(meta["fps"])))
     for t in range(len(flags)):
         set_mujoco_frame_state(model, data, arrays, t)
         for i, side in enumerate(("left","right")):
@@ -680,13 +685,17 @@ def export_batch_stage5(
         xml_path.write_text(xml_str, encoding="utf-8")
         if quality is not None:
             quality.update(accepted=accepted, reasons=reasons)
+            for side, phases in quality.get("motion",{}).items():
+                task = phases["task"]
+                peaks = {k:(v["max_step_mm"],v["peak_frame"]) for k,v in task.items()}
+                tqdm.write(f"[Motion] {vid_name} {side} (mm, frame) {peaks}")
             (scene_dir / "quality_report.json").write_text(
                 json.dumps(quality, indent=2, allow_nan=False), encoding="utf-8")
             tqdm.write(f"[Quality] {vid_name}: " + str({
                 k: {key: v[key] for key in ("p95_gap_mm", "deep_fraction", "clean_contact_ratio",
                                              "anchor_jump_frames", "max_wrist_correction_mm")}
                 for k,v in quality["contact"].items()}))
-        if meta.get("refinement") in ("skeleton_p4","skeleton_p41"):
+        if meta.get("refinement") in ("skeleton_p4","skeleton_p41","skeleton_p50"):
             save_stage_npz(scene_dir/"trajectory.npz",arrays,meta)
         else:
             shutil.copy2(s4_npz, scene_dir / "trajectory.npz")

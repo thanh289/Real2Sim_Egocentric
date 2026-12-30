@@ -31,5 +31,6 @@ def load_predictor():
     if tvio is not None and not hasattr(tvio,"write_video"):
         tvio.write_video = write_video
     from models.SpaTrackV2.models.predictor import Predictor
+    from .spa_ba import install
+    install()
     return Predictor
-

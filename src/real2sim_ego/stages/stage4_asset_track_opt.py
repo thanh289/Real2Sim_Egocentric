@@ -117,6 +117,8 @@ def track_points_2d_spatracker_or_flow(
             diagnostics["tracker"] = backend
             return out
         except Exception as exc:
+            import traceback
+            traceback.print_exc(limit=10)
             print(f"[Stage 4] SpaTrackerV2 unavailable ({type(exc).__name__}: {exc}); falling back to `flow_moge` 3D point tracker.")
 
     diagnostics["tracker"] = "flow_moge"
@@ -762,7 +764,7 @@ def process_video_stage4(
         obj_pos_raw, selected, palms, np.column_stack([l_valid,r_valid]),
         asset.collision_half_extents, asset.geom_kind, fps,
         np.isin(diag["sources"],["kabsch","mask_centroid"]))
-    tqdm.write(f"[P4.1] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
+    tqdm.write(f"[P5.0] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
     tqdm.write(f"[Grasp] {vid_path.stem} supported L/R={(confidence>0).sum(0).tolist()} "
                f"depth recovery={(confidence==1).sum(0).tolist()}")
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
@@ -803,7 +805,7 @@ def process_video_stage4(
     metrics = report(obj_pos_opt, obj_rot, obj_pos_raw, events, asset_dict, diag["sources"])
     metrics.update(active_hand=hand_name(confidence), co_motion_matches=matches,
                    lift_detected=any(e["lift_detected"] for e in events))
-    tqdm.write(f"[P4.1] {vid_path.stem} events={events}")
+    tqdm.write(f"[P5.0] {vid_path.stem} events={events}")
     obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
     left_pre, right_pre = l_joints_opt, r_joints_opt
     l_joints_opt = refine(left_pre, l_valid, confidence[:,0], obj_pos_opt, obj_rot,
@@ -815,7 +817,7 @@ def process_video_stage4(
     r_joints_opt = clear_rim(r_joints_opt,right_pre,r_valid,confidence[:,1],obj_pos_opt,obj_rot,asset_dict,events)
     s4_meta = dict(s2_meta)
     s4_meta["spa_attempts"] = diag.get("spa_attempts",[])
-    s4_meta.update(refinement="skeleton_p41", tracker=diag["tracker"],
+    s4_meta.update(refinement="skeleton_p50", requested_tracker=scfg.tracker_backend, tracker=diag["tracker"],
                    task="pick_and_place", events=events, placement=metrics)
     if "camera_quality" not in s4_meta and "camera_inliers" in s2_arrays:
         counts = s2_arrays["camera_inliers"][1:]
@@ -874,10 +876,14 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--num_shards", type=int, default=1)
     parser.add_argument("--shard_id", type=int, default=0)
+    parser.add_argument("--tracker_backend",choices=["flow_moge","spatracker_v2"],
+                        help="Override the configured tracker for an A/B run")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if args.tracker_backend:
+        cfg.stage4_asset_track_opt.tracker_backend = args.tracker_backend
     videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)

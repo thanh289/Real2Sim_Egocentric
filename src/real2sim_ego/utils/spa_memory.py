@@ -47,6 +47,9 @@ def run_profiles(run, frames, seeds, objects, hands, model_id, device, rgbd, dia
         except (RuntimeError,ValueError,AssertionError) as exc:
             attempt["status"] = "oom" if isinstance(exc,torch.cuda.OutOfMemoryError) else "failed"
             attempt["reason"] = str(exc)[:180]
+        except Exception as exc:
+            attempt.update(status="error",reason=f"{type(exc).__name__}: {exc}"[:300])
+            raise
         finally:
             if gpu:
                 attempt["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)

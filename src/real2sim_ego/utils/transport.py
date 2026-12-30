@@ -40,21 +40,28 @@ def classify_events(p, r, confidence, events, asset, fps):
         held = confidence[start:end].any(1)
         z = clearance[start:end]
         lift = None
-        # Select a sustained ascent into the main carry, not an isolated early bump.
-        strength = np.minimum.reduce([np.where(held[k:k+len(z)-count+1], z[k:k+len(z)-count+1], 0.)
-                                      for k in range(count)]) if len(z)>=count else np.empty(0)
-        peak = int(strength.argmax()) if strength.size else -1
-        first = peak
-        while first>0 and strength[first-1]>limit:
-            first -= 1
-        for i in range(max(0,first),peak+1):
-            # Require a sustained gap and an ascent relative to a prior surface.
-            t = start+i
+        # Score whole sustained lift intervals. A late vertical wobble near
+        # release should not outrank a carry across the table.
+        above = held & (z>limit)
+        boundaries = np.diff(np.r_[0,above,0])
+        candidates = []
+        pad = max(1,round(.15*fps))
+        for first,last in zip(np.flatnonzero(boundaries==1),np.flatnonzero(boundaries==-1)):
+            if last-first<count:
+                continue
+            t = start+int(first)
             previous = clearance[max(0,t-round(.5*fps)):t]
-            if (held[i:i+count].all() and z[i:i+count].min()>limit
-                    and previous.size and z[i:i+count].max()-previous.min()>.5*limit):
-                lift = t
-                break
+            if not previous.size or z[first:last].max()-previous.min()<=.5*limit:
+                continue
+            xy = p[max(start,t-pad):min(end,start+last+pad),:2]
+            travel = float(np.linalg.norm(np.ptp(xy,axis=0)))
+            score = travel + min(.05,float(np.median(z[first:last])))
+            candidates.append((score,t,travel))
+        if candidates:
+            _,lift,travel = max(candidates,key=lambda v:v[0])
+            e["lift_travel_mm"] = travel*1000
+        else:
+            e["lift_travel_mm"] = None
         if lift is not None:
             e["transport_frame"] = min(lift,e["transport_frame"])
         displacement = np.linalg.norm(p[start:end,:2]-p[start,:2],axis=1)
