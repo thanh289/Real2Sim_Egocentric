@@ -32,7 +32,7 @@ stage4_asset_track_opt:
   default_density_kg_m3: 650.0       # Reasonable rigid plastic/wood density for MuJoCo inertia
 
   # 6DoF tracking
-  tracker_backend: "spatracker_v2"   # "spatracker_v2" or "flow_moge" (optical-flow + MoGe-2 3D fallback)
+  tracker_backend: "flow_moge"   # flow_moge (default), spatracker_v2, or auto (compare both per clip)
   spatracker_model_id: "Yuxihenry/SpatialTrackerV2-Offline"
   max_track_points: 256
   kabsch_ransac_thresh_m: 0.020

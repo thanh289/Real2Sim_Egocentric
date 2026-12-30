@@ -45,7 +45,7 @@ class Stage4Config:
     cylinder_circularity_thresh: float = 0.86
     coacd_threshold: float = 0.06
     default_density_kg_m3: float = 650.0
-    tracker_backend: str = "spatracker_v2"
+    tracker_backend: str = "flow_moge"
     spatracker_model_id: str = "Yuxihenry/SpatialTrackerV2-Offline"
     max_track_points: int = 256
     kabsch_ransac_thresh_m: float = 0.020

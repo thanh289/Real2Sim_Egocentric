@@ -3,8 +3,8 @@
 Combines:
 1. Clean Frame-0 3D asset creation (`box`, `cylinder`, or `2.5D extruded mesh` + `CoACD`) with
    `min_collision_thickness_m >= 8mm` so thin/flat parts (lids, keyboards, brackets) never tunnel.
-2. 6DoF rigid object trajectory estimation across video via `SpaTrackerV2` (primary) or
-   pyramidal Lucas-Kanade optical flow lifted through stabilized `MoGe-2` depth (`flow_moge` fallback),
+2. 6DoF rigid object trajectory estimation across video via optional `SpaTrackerV2` or
+   pyramidal Lucas-Kanade optical flow lifted through stabilized `MoGe-2` depth (`flow_moge` default),
    solved per-frame with outlier-robust `kabsch_ransac_se3` + quaternion SLERP gap filling.
 3. Fast PyTorch (~150 Adam steps, ~1-2s/clip) joint Hand-Object-Table refinement enforcing:
    - Zero table penetration (`z >= 0` for all hand joints/vertices and object bottom corners).
@@ -16,6 +16,7 @@ Combines:
 from __future__ import annotations
 
 import argparse
+from real2sim_ego.utils.tracking_quality import assess, silhouette_iou, prefer_spa
 from real2sim_ego.utils.interaction import classify
 from real2sim_ego.utils.transport import classify_events, hand_name, select_hands
 from real2sim_ego.utils.placement import segment, settle, report
@@ -98,7 +99,7 @@ def track_points_2d_spatracker_or_flow(
     backend: str,
     model_id: str,
     device: str,
-    diagnostics=None, rgbd=None,
+    diagnostics=None, rgbd=None, allow_fallback=True,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Track `N` seed pixels across `T` frames, returning `(tracks_uv [T, N, 2], vis_mask [T, N])`."""
     T = frames_rgb.shape[0]
@@ -117,6 +118,8 @@ def track_points_2d_spatracker_or_flow(
             diagnostics["tracker"] = backend
             return out
         except Exception as exc:
+            if not allow_fallback:
+                raise
             import traceback
             traceback.print_exc(limit=10)
             print(f"[Stage 4] SpaTrackerV2 unavailable ({type(exc).__name__}: {exc}); falling back to `flow_moge` 3D point tracker.")
@@ -336,8 +339,12 @@ def estimate_object_6dof_trajectory(
     sources = np.full(T, "interpolated", dtype="<U16")
     sources[0] = "initial"
     counts = np.zeros(T, np.int32)
+    available = np.zeros(T, np.int32)
+    ratio = np.full(T, np.nan, np.float32)
+    rmse = np.full(T, np.nan, np.float32)
     if diagnostics is not None:
-        diagnostics.update(sources=sources, inliers=counts)
+        diagnostics.update(sources=sources, inliers=counts, usable=available,
+                           ratio=ratio, rmse_mm=rmse)
 
     if tracks_uv.shape[1] >= 3:
         pts_w_0, ok_0 = backproject_pixels_to_world(
@@ -367,7 +374,8 @@ def estimate_object_6dof_trajectory(
                 tracks_uv[t], depth_maps[t], valid_depth_masks[t], intrinsics_px[t], T_world_from_cam[t]
             )
             usable = ok_0 & vis_2d[t] & ok_t
-            if np.count_nonzero(usable) >= 6:
+            available[t] = np.count_nonzero(usable)
+            if available[t] >= 6:
                 R_t, p_t, inliers = kabsch_ransac_se3(
                     pts_local_0[usable],
                     pts_w_t[usable],
@@ -376,7 +384,11 @@ def estimate_object_6dof_trajectory(
                     rng_seed=t,
                 )
                 counts[t] = np.count_nonzero(inliers)
+                ratio[t] = counts[t] / available[t]
                 if counts[t] >= 5:
+                    predicted = pts_local_0[usable][inliers] @ R_t.T + p_t
+                    delta = predicted - pts_w_t[usable][inliers]
+                    rmse[t] = 1000*np.sqrt(np.mean(np.sum(delta**2, axis=1)))
                     sources[t] = "kabsch"
                     rot_traj[t] = R_t
                     pos_traj[t] = p_t
@@ -718,36 +730,67 @@ def process_video_stage4(
     r_valid = s3_arrays["right_valid"].astype(bool)
 
     seed_uv_0 = sample_seed_pixels_in_mask(obj_masks[0], valid_depth[0], max_points=scfg.max_track_points)
-    diag = {}
-    tracks_uv, vis_2d = track_points_2d_spatracker_or_flow(
-        frames_rgb=frames_rgb,
-        seed_uv_0=seed_uv_0,
-        obj_masks=obj_masks,
-        hand_union_masks=hand_union,
-        backend=scfg.tracker_backend,
-        model_id=scfg.spatracker_model_id, diagnostics=diag,
-        rgbd=(depth_maps,intrinsics_px,T_world_from_cam,valid_depth),
-        device=device,
-    )
+    fps = float(s2_meta["fps"])
+    requested = scfg.tracker_backend
+    if requested not in ("flow_moge", "spatracker_v2", "auto"):
+        raise ValueError(f"Unknown tracker {requested}")
+    summaries = {}
 
-    obj_pos_raw, obj_rot, pose_valid = estimate_object_6dof_trajectory(
-        asset=asset,
-        tracks_uv=tracks_uv,
-        vis_2d=vis_2d,
-        obj_masks=obj_masks,
-        hand_union_masks=hand_union,
-        depth_maps=depth_maps,
-        valid_depth_masks=valid_depth,
-        intrinsics_px=intrinsics_px,
-        T_world_from_cam=T_world_from_cam,
-        left_joints_world=l_joints_raw,
-        left_valid=l_valid,
-        right_joints_world=r_joints_raw,
-        right_valid=r_valid,
-        ransac_thresh_m=scfg.kabsch_ransac_thresh_m,
-        ransac_iters=scfg.kabsch_ransac_iters,
-        hand_contact=s2_arrays.get("hand_contact"), diagnostics=diag,
-    )
+    def candidate(backend, diag, **options):
+        tracks_uv, vis_2d = track_points_2d_spatracker_or_flow(
+            frames_rgb=frames_rgb,
+            seed_uv_0=seed_uv_0,
+            obj_masks=obj_masks,
+            hand_union_masks=hand_union,
+            backend=backend,
+            model_id=scfg.spatracker_model_id, diagnostics=diag,
+            rgbd=(depth_maps,intrinsics_px,T_world_from_cam,valid_depth),
+            device=device, **options,
+        )
+
+        obj_pos_raw, obj_rot, pose_valid = estimate_object_6dof_trajectory(
+            asset=asset,
+            tracks_uv=tracks_uv,
+            vis_2d=vis_2d,
+            obj_masks=obj_masks,
+            hand_union_masks=hand_union,
+            depth_maps=depth_maps,
+            valid_depth_masks=valid_depth,
+            intrinsics_px=intrinsics_px,
+            T_world_from_cam=T_world_from_cam,
+            left_joints_world=l_joints_raw,
+            left_valid=l_valid,
+            right_joints_world=r_joints_raw,
+            right_valid=r_valid,
+            ransac_thresh_m=scfg.kabsch_ransac_thresh_m,
+            ransac_iters=scfg.kabsch_ransac_iters,
+            hand_contact=s2_arrays.get("hand_contact"), diagnostics=diag,
+        )
+
+        iou = silhouette_iou(obj_pos_raw, obj_rot, asset, obj_masks, hand_union,
+                             intrinsics_px, T_world_from_cam)
+        filtered, stats = assess(obj_pos_raw, obj_rot, diag, iou,
+                                 asset.collision_half_extents, asset.geom_kind, fps)
+        summaries[diag["tracker"]] = stats
+        return obj_pos_raw, filtered, pose_valid, obj_rot, tracks_uv, vis_2d, diag
+
+    result = candidate("flow_moge" if requested == "auto" else requested, {})
+    reason = "configured" if result[-1]["tracker"] == requested else "fallback or no seeds"
+    if requested == "auto" and len(seed_uv_0):
+        trial = {}
+        try:
+            challenger = candidate("spatracker_v2", trial, allow_fallback=False)
+            use_spa, reason = prefer_spa(summaries["flow_moge"], summaries["spatracker_v2"])
+            if use_spa:
+                result = challenger
+        except Exception as exc:
+            reason = f"SpaTracker unavailable ({type(exc).__name__}: {exc})"
+        result[-1]["spa_attempts"] = trial.get("spa_attempts", [])
+    obj_pos_raw, obj_rot, pose_valid, raw_rot, tracks_uv, vis_2d, diag = result
+    tracking_quality = dict(version="5.0.1", candidates=summaries, reason=reason,
+                            selected=diag["tracker"], requested=requested)
+    tqdm.write(f"[Tracking] {vid_path.stem} {reason} "
+               f"rotation repairs={np.flatnonzero(diag['rotation_repaired']).tolist()}")
 
     flags = s2_arrays.get("hand_contact")
     if flags is None:
@@ -755,7 +798,6 @@ def process_video_stage4(
     confidence = np.column_stack([
         classify(j, valid, obj_pos_raw, obj_masks, flags[:,i].astype(bool), T_world_from_cam, intrinsics_px)
         for i,(j,valid) in enumerate(((l_joints_raw,l_valid),(r_joints_raw,r_valid)))])
-    fps = float(s2_meta["fps"])
     palms = np.stack([j[:,[0,5,9,13,17]].mean(1) for j in (l_joints_raw,r_joints_raw)],1)
     raw_confidence = confidence
     selected, matches = select_hands(obj_pos_raw, palms, np.column_stack([l_valid,r_valid]),
@@ -764,7 +806,7 @@ def process_video_stage4(
         obj_pos_raw, selected, palms, np.column_stack([l_valid,r_valid]),
         asset.collision_half_extents, asset.geom_kind, fps,
         np.isin(diag["sources"],["kabsch","mask_centroid"]))
-    tqdm.write(f"[P5.0] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
+    tqdm.write(f"[P5.0.1] {vid_path.stem} tracker={diag['tracker']} active_hand={hand_name(confidence)} matches={matches}")
     tqdm.write(f"[Grasp] {vid_path.stem} supported L/R={(confidence>0).sum(0).tolist()} "
                f"depth recovery={(confidence==1).sum(0).tolist()}")
     d_obj, d_left, d_right = optimize_hand_object_table_trajectories(
@@ -787,7 +829,7 @@ def process_video_stage4(
     )
 
     obj_pos_opt = obj_pos_raw + d_obj
-    raw_rot = obj_rot.copy()
+
     l_joints_opt = l_joints_raw + d_left[:, None, :]
     r_joints_opt = r_joints_raw + d_right[:, None, :]
 
@@ -805,7 +847,7 @@ def process_video_stage4(
     metrics = report(obj_pos_opt, obj_rot, obj_pos_raw, events, asset_dict, diag["sources"])
     metrics.update(active_hand=hand_name(confidence), co_motion_matches=matches,
                    lift_detected=any(e["lift_detected"] for e in events))
-    tqdm.write(f"[P5.0] {vid_path.stem} events={events}")
+    tqdm.write(f"[P5.0.1] {vid_path.stem} events={events}")
     obj_quat_wxyz = rotmat_to_quat_wxyz(obj_rot)
     left_pre, right_pre = l_joints_opt, r_joints_opt
     l_joints_opt = refine(left_pre, l_valid, confidence[:,0], obj_pos_opt, obj_rot,
@@ -816,6 +858,7 @@ def process_video_stage4(
     l_joints_opt = clear_rim(l_joints_opt,left_pre,l_valid,confidence[:,0],obj_pos_opt,obj_rot,asset_dict,events)
     r_joints_opt = clear_rim(r_joints_opt,right_pre,r_valid,confidence[:,1],obj_pos_opt,obj_rot,asset_dict,events)
     s4_meta = dict(s2_meta)
+    s4_meta["tracking_quality"] = tracking_quality
     s4_meta["spa_attempts"] = diag.get("spa_attempts",[])
     s4_meta.update(refinement="skeleton_p50", requested_tracker=scfg.tracker_backend, tracker=diag["tracker"],
                    task="pick_and_place", events=events, placement=metrics)
@@ -843,6 +886,13 @@ def process_video_stage4(
             "grasp_confidence_raw": raw_confidence,
             "task_state": states,
             "pre_settle_clearance_m": clearance,
+            "tracks_uv": tracks_uv.astype(np.float32),
+            "tracks_visible": vis_2d,
+            "pose_usable": diag["usable"],
+            "pose_inlier_ratio": diag["ratio"],
+            "pose_rmse_mm": diag["rmse_mm"],
+            **{"pose_"+k: diag[k] for k in ("mask_iou", "rotation_repaired", "translation_mm",
+                                           "rotation_deg", "angular_speed_deg_s", "angular_accel_deg_s2")},
             "pose_source": diag["sources"],
             "pose_inliers": diag["inliers"],
             "obj_pos_world": obj_pos_opt.astype(np.float32),
@@ -876,7 +926,7 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--num_shards", type=int, default=1)
     parser.add_argument("--shard_id", type=int, default=0)
-    parser.add_argument("--tracker_backend",choices=["flow_moge","spatracker_v2"],
+    parser.add_argument("--tracker_backend",choices=["flow_moge","spatracker_v2","auto"],
                         help="Override the configured tracker for an A/B run")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()

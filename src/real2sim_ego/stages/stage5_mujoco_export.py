@@ -542,6 +542,7 @@ def contact_quality(xml_path, arrays, meta, cfg):
         if meta.get("refinement")=="skeleton_p50":
             from real2sim_ego.utils.motion_quality import hand_motion
             quality.update(version=5, requested_tracker=meta.get("requested_tracker"),
+                           tracking_quality=meta.get("tracking_quality", {}),
                            spa_attempts=meta.get("spa_attempts",[]),
                            motion=hand_motion(arrays,meta["events"],float(meta["fps"])))
     for t in range(len(flags)):

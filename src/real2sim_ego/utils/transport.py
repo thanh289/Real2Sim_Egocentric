@@ -22,9 +22,23 @@ def select_hands(pos, palms, valid, confidence, fps):
         edges = np.diff(np.r_[0, usable[:,side], 0])
         for a,b in zip(np.where(edges==1)[0],np.where(edges==-1)[0]):
             own = matched[a:max(a,b-lag),side].sum()
-            other = matched[max(0,a-2*lag):b+2*lag,1-side].sum()
-            if other>=3 and own<=other*.25 and own<3:
+            # Compare overlapping holds, including their full transport duration.
+            # A short genuine co-grasp or independent carry should survive.
+            runs = np.diff(np.r_[0, usable[:,1-side], 0])
+            for start,end in zip(np.flatnonzero(runs==1), np.flatnonzero(runs==-1)):
+                if end <= a-2*lag or start >= b+2*lag:
+                    continue
+                other = matched[start:max(start,end-lag),1-side].sum()
+                overlap = matched[max(0,a-lag):b+lag,1-side].sum()
+                if overlap < max(2,lag) or own > .25*other:
+                    continue
+                if own and (own >= .5*overlap or own >= .5*max(1,b-a-lag)):
+                    continue
+                if own and (a < start-lag and matched[a:start-lag,side].any()
+                            or b > end+lag and matched[end:b-lag,side].any()):
+                    continue
                 out[a:b,side] = 0
+                break
     return out, matched.sum(0).tolist()
 
 
