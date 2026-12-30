@@ -65,6 +65,7 @@ class Stage4Config:
 class Stage5Config:
     timestep_s: float = 0.002
     render_preview_mp4: bool = True
+    hand_visual: str = "skin"
     preview_width: int = 640
     preview_height: int = 480
     max_frame_jump_m: float = 0.15

@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 from tqdm import tqdm
 
+from real2sim_ego.utils.hand_skin import visual_model, update_surface
 from real2sim_ego.config import PipelineConfig, load_config
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
 from real2sim_ego.stages.stage2_sam2_moge import unpack_bool_masks
@@ -311,6 +312,8 @@ def set_mujoco_frame_state(
             if geom_id >= 0:
                 model.geom_size[geom_id, 1] = half_len
 
+    if model.nskin:
+        update_surface(model, s4_arrays, frame_idx)
     mujoco.mj_forward(model, data)
 
 
@@ -393,6 +396,7 @@ def render_headless_preview_mp4(
     obj_masks: Optional[np.ndarray] = None,
     left_masks: Optional[np.ndarray] = None,
     right_masks: Optional[np.ndarray] = None,
+    hand_visual: str = "skin",
 ) -> bool:
     """Render synchronized diagnostic panels at the same simulation state."""
     renderer = None
@@ -401,7 +405,7 @@ def render_headless_preview_mp4(
     try:
         import mujoco
 
-        model = mujoco.MjModel.from_xml_path(str(xml_path))
+        model = visual_model(xml_path, s4_arrays, hand_visual)
         data = mujoco.MjData(model)
 
         # Dynamically center overview camera over trajectory midpoint so whole motion stays framed!
@@ -446,7 +450,7 @@ def render_headless_preview_mp4(
             front = _caption(render("grasp_front"), "FRONT    /    object follow")
             right = _caption(render("grasp_right"), "RIGHT    /    object follow")
             gap = _grasp_readout(model, data, s4_arrays, t, pairs)
-            _caption(front, "Nearest fingertip (mm)     " + gap, bottom=True)
+            _caption(front, "Fingertip collider (mm)     " + gap, bottom=True)
             _caption(right, "+ gap     /     - penetration     /     -- unavailable", bottom=True)
             frames.append(np.vstack((np.hstack((ref, ego)), np.hstack((front, right)))))
         write_mp4(out_mp4_path, frames, fps=fps)
@@ -459,7 +463,7 @@ def render_headless_preview_mp4(
             renderer.close()
 
 
-def launch_interactive_viewer(scene_dir: Path, dynamic_physics: bool = False) -> None:
+def launch_interactive_viewer(scene_dir: Path, dynamic_physics: bool = False, hand_visual: str = "skin") -> None:
     """Open MuJoCo's interactive desktop 3D viewer on Windows/macOS/Linux desktop."""
     import mujoco
     import mujoco.viewer
@@ -470,7 +474,7 @@ def launch_interactive_viewer(scene_dir: Path, dynamic_physics: bool = False) ->
     fps = float(meta.get("fps", 15.0))
     T = arrays["obj_pos_world"].shape[0]
 
-    model = mujoco.MjModel.from_xml_path(str(xml_path))
+    model = visual_model(xml_path, arrays, hand_visual)
     data = mujoco.MjData(model)
     set_mujoco_frame_state(model, data, arrays, frame_idx=0, kinematic_object=True)
 
@@ -753,6 +757,7 @@ def export_batch_stage5(
                 obj_masks=om,
                 left_masks=lm,
                 right_masks=rm,
+                hand_visual=cfg.stage5_mujoco.hand_visual,
             )
 
         if accepted:
@@ -773,12 +778,16 @@ def main() -> None:
     parser.add_argument("--stage2_dir", type=str, default=None, help="Optional stage2 folder for mask contour overlay")
     parser.add_argument("--view_scene", type=str, default=None, help="Path to an exported scene folder to view interactively")
     parser.add_argument("--dynamic_physics", action="store_true", help="Enable full dynamic MuJoCo stepping in viewer")
+    parser.add_argument("--hand_visual", choices=["skin", "skeleton"])
     parser.add_argument("--config", type=str, default=None)
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if args.hand_visual:
+        cfg.stage5_mujoco.hand_visual = args.hand_visual
     if args.view_scene:
-        launch_interactive_viewer(Path(args.view_scene), dynamic_physics=args.dynamic_physics)
+        launch_interactive_viewer(Path(args.view_scene), dynamic_physics=args.dynamic_physics,
+                                  hand_visual=cfg.stage5_mujoco.hand_visual)
         return
 
     if not args.stage4_dir or not args.out_dir:

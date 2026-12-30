@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from real2sim_ego.utils.tracking_quality import assess, silhouette_iou, prefer_spa
+from real2sim_ego.utils.hand_skin import skin_arrays
 from real2sim_ego.utils.interaction import classify
 from real2sim_ego.utils.transport import classify_events, hand_name, select_hands
 from real2sim_ego.utils.placement import segment, settle, report
@@ -874,6 +875,8 @@ def process_video_stage4(
     save_stage_npz(
         out_npz,
         arrays={
+            **skin_arrays(s3_arrays, "left", l_joints_opt),
+            **skin_arrays(s3_arrays, "right", r_joints_opt),
             "left_joints_world_raw": l_joints_raw,
             "right_joints_world_raw": r_joints_raw,
             "left_joints_pre_refine": left_pre,

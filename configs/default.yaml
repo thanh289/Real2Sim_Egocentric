@@ -52,6 +52,7 @@ stage4_asset_track_opt:
 stage5_mujoco:
   timestep_s: 0.002
   render_preview_mp4: true
+  hand_visual: skin   # skin (MANO when available) or skeleton
   preview_width: 640
   preview_height: 480
   # Auto-Filter thresholds ("majority clean outputs, auto-drop edge failures")
