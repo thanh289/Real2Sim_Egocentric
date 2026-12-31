@@ -27,6 +27,7 @@ SCHEMA = record(
     support_evidence=TEXT,
     requires_lift=choice("yes no unknown"),
     requires_placement=choice("yes no unknown"),
+    search_points=many(record(object_id=TEXT, frame=INT, x=INT, y=INT)),
     objects=many(record(
         id=TEXT, name=TEXT, appearance=TEXT,
         roles=many(choice("target held tool support container environment other")),
@@ -46,6 +47,18 @@ Infer the action from changes in contact, object position and state across frame
 Use generic visual names when identity or contents are ambiguous. Do not complete
 caption placeholders or infer material, food type or intent without evidence.
 Exclude incidental nearby items. Distinguish a held instance from a group of similar items.
+Hands and body parts are actors, never inventory objects. Check for a small separate
+instance between fingertips or at the working end of a tool across the temporal sequence.
+If the object is clearly being manipulated but its identity is ambiguous, inventory it
+with a generic visual name. Never substitute the parent or a nearby group for the part.
+If the item is too small for reliable anchors, give up to two search_points for its ID
+in different sharp TARGET frames at the suspected contact location (image pixels x,y).
+Use [] when there is no grounded search location. These points guide zoom only.
+Do not infer contact from proximity, a caption or the presence of a plausible tool.
+Use holds, grasps, stabilizes, touches, contacts, manipulates, pushes, pulls or grips for
+direct hand contact. Use approaches for reaching without visible contact. Use contacts
+for a tool acting on another item. Rate occluded or ambiguous contact low. Separate
+the current action from surrounding activities, especially when direction is unclear.
 Do not infer an unseen pickup, placement or table. Support means a visible surface actually
 supporting the relevant object. Distinguish an unseen surface from an uncertain contact.
 Inventory all relevant physical instances, including tools, manipulated parts, receptacles,
@@ -80,7 +93,7 @@ def request(client, model, frames, caption):
     content.append(dict(type="text", text=f"Allowed phase endpoints: {target}. "
                         "Analyze target. Optional noisy caption: " + json.dumps(caption)))
     return client.messages.create(
-        model=model, max_tokens=4096, system=SYSTEM,
+        model=model, max_tokens=6144, system=SYSTEM,
         messages=[dict(role="user", content=content)],
         output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
 
@@ -138,6 +151,8 @@ def _repair_phases(phases, target, warnings):
 
 
 def validate(raw, frames):
+    if isinstance(raw, dict) and "search_points" not in raw:
+        raw = dict(raw, search_points=[])
     graph = _check(raw, SCHEMA)
     sizes = {f["frame"]: (f["width"], f["height"]) for f in frames}
     target = {f["frame"] for f in frames if f["target"]}
@@ -159,6 +174,15 @@ def validate(raw, frames):
         obj["anchors"] = good
         if not good or obj["confidence"] == "low":
             warnings.append(f"{key}: check localization or identity")
+    points = []
+    for point in graph["search_points"]:
+        w, h = sizes.get(point["frame"], (0, 0))
+        if (point["object_id"] in ids and point["frame"] in target
+                and 0 <= point["x"] < w and 0 <= point["y"] < h):
+            points.append(point)
+        else:
+            warnings.append("Ignored invalid zoom location")
+    graph["search_points"] = points
     graph["phases"] = _repair_phases(graph["phases"], target, warnings)
     for phase in graph["phases"]:
         for edge in phase["relations"]:
@@ -173,3 +197,51 @@ def validate(raw, frames):
     if graph["support"] == "uncertain":
         warnings.append("Check surface contact")
     return graph, list(dict.fromkeys(warnings + graph["uncertainties"]))
+
+
+CONTACT = {"holds", "grasps", "stabilizes", "touches", "contacts", "manipulates",
+           "pushes", "pulls", "grips", "pinches", "lifts", "presses", "supports"}
+HANDS = {"left_hand", "right_hand", "unknown_hand"}
+
+
+def select_objects(graph, frames, regions=None):
+    """Admit only supported interactions. A visible crop alone never establishes contact."""
+    target = {f["frame"] for f in frames if f["target"]}
+    direct, indirect, weak = set(), set(), set()
+    for phase in graph["phases"]:
+        linked = set()
+        for e in phase["relations"]:
+            if e["subject"] in HANDS and e["verb"].strip().lower() in CONTACT:
+                (weak if e["confidence"] == "low" else linked).add(e["object_id"])
+        direct.update(linked)
+        for e in phase["relations"]:
+            if (e["subject"] in linked and e["verb"].strip().lower() in CONTACT
+                    and e["confidence"] != "low"):
+                indirect.add(e["object_id"])
+
+    result = {}
+    for obj in graph["objects"]:
+        key = obj["id"]
+        anchors = [b for b in obj["anchors"] if b["frame"] in target]
+        review = (regions or {}).get(key)
+        if review and not review.get("accepted"):
+            anchors = [b for b in anchors if b != review["box"]]
+        if re.fullmatch(r"(?:the )?(?:left |right |both )?(?:hands?|arms?|legs?|fingers?|forearms?)",
+                        obj["name"].strip().lower()):
+            status, reason = "context", "body_part"
+        elif key not in direct | indirect:
+            if {"held", "target", "tool"}.intersection(obj["roles"]) and (key in weak or "held" in obj["roles"]):
+                status, reason = "review", "weak_or_missing_contact"
+            else:
+                status, reason = "context", "no_supported_interaction"
+        elif not anchors:
+            status, reason = "review", "no_reliable_target_box"
+        elif obj["confidence"] == "low":
+            status, reason = "review", "uncertain_identity"
+        elif any(r["object_id"] == key and r["point"] for r in (regions or {}).values()):
+            status, reason = "review", "zoom_hypothesis"
+        else:
+            status = "candidate"
+            reason = "hand_contact" if key in direct else "object_contact"
+        result[key] = dict(status=status, reason=reason, anchors=anchors if status == "candidate" else [])
+    return result

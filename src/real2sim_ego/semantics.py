@@ -11,13 +11,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .scene_graph import SCHEMA, SYSTEM, request, validate
+from .scene_graph import SCHEMA, SYSTEM, request, validate, select_objects
 from . import anchor_review
 
 
 def sample_indices(n, start, stop, budget):
-    if not 0 <= start < stop <= n or not 3 <= budget <= 16:
-        raise ValueError("Expected valid NB0 frame range and 3..16 samples")
+    if not 0 <= start < stop <= n or not 3 <= budget <= 20:
+        raise ValueError("Expected valid NB0 frame range and 3..20 samples")
     # Keep at most one sample per context side unless the target is very short.
     left = int(budget >= 5 and start > 0)
     right = int(budget >= 5 and stop < n)
@@ -82,7 +82,7 @@ def extract(video, row, budget):
     return frames
 
 
-def preview(path, frames, graph):
+def preview(path, frames, graph, selection, regions, checks):
     colors = [(59, 230, 255), (235, 135, 245), (255, 210, 65), (135, 245, 110)]
     tiles = []
     for frame in frames:
@@ -92,17 +92,37 @@ def preview(path, frames, graph):
         image = cv2.resize(image, (round(w*scale), round(h*scale)))
         tile = np.full((392, 480, 3), 22, np.uint8)
         for i, obj in enumerate(graph["objects"]):
+            decision = selection[obj["id"]]
+            if decision["status"] == "context":
+                continue
             color = colors[i % len(colors)]
-            for box in obj["anchors"]:
+            tentative = decision["status"] == "review"
+            for box in (obj["anchors"] if tentative else decision["anchors"]):
                 if box["frame"] == frame["frame"]:
                     x, y, u, v = (round(box[k]*scale) for k in ("x1", "y1", "x2", "y2"))
-                    cv2.rectangle(image, (x, y), (u, v), color, 2)
-                    cv2.putText(image, obj["id"], (min(x, image.shape[1]-48), max(17, y-5)),
+                    cv2.rectangle(image, (x, y), (u, v), color, 1 if tentative else 2)
+                    cv2.putText(image, obj["id"] + ("?" if tentative else ""), (min(x, image.shape[1]-48), max(17, y-5)),
                                 cv2.FONT_HERSHEY_SIMPLEX, .55, color, 2, cv2.LINE_AA)
         tile[32:32+image.shape[0], :image.shape[1]] = image
         label = "TARGET" if frame["target"] else "context"
         cv2.putText(tile, f"{label}    f{frame['frame']}", (10, 23), cv2.FONT_HERSHEY_SIMPLEX,
                     .6, (130, 235, 155) if frame["target"] else (175, 175, 175), 1, cv2.LINE_AA)
+        tiles.append(tile)
+    verdicts = {c["id"]: c["verdict"] for c in checks["checks"]} if checks else {}
+    for key, r in regions.items():
+        image = cv2.imdecode(np.frombuffer(r["jpeg"], np.uint8), cv2.IMREAD_COLOR)
+        h, w = image.shape[:2]
+        scale = min(480/w, 360/h)
+        tile = np.full((392, 480, 3), 22, np.uint8)
+        image = cv2.resize(image, (round(w*scale), round(h*scale)))
+        tile[32:32+image.shape[0], :image.shape[1]] = image
+        frame = (r["point"] or r["box"])["frame"]
+        label = "search" if r["point"] else "crop"
+        status = verdicts.get(key, "failed")
+        if status == "visible" and not r.get("accepted"):
+            status = "conflicting"
+        cv2.putText(tile, f"{label} {r['object_id']}    f{frame}    {status}", (10, 23),
+                    cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 215, 140), 1, cv2.LINE_AA)
         tiles.append(tile)
     if len(tiles) % 2:
         tiles.append(np.zeros_like(tiles[0]))
@@ -132,14 +152,14 @@ def load_rows(root):
     return rows
 
 
-def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=True,
+def run(root, output, client, model="claude-haiku-5-5", budget=20, use_caption=True,
         limit=None, refresh=False, verify_boxes=True):
     root, output = Path(root), Path(output)
     rows = load_rows(root)
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("limit must be positive or None")
-    if type(budget) is not int or not 3 <= budget <= 16:
-        raise ValueError("Use 3..16 frames")
+    if type(budget) is not int or not 3 <= budget <= 20:
+        raise ValueError("Use 3..20 frames")
     rows = rows[:limit]
     output.mkdir(parents=True, exist_ok=True)
     results = []
@@ -155,7 +175,7 @@ def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=Tr
             frames = extract(video, row, budget)
             caption = row.get("target_caption", "") if use_caption else ""
             meta = [{k: v for k, v in f.items() if k != "jpeg"} for f in frames]
-            config = dict(version="6.1.1", model=model, manifest=row, frames=meta,
+            config = dict(version="6.1.2", model=model, manifest=row, frames=meta,
                           use_caption=use_caption, budget=budget)
             digest = hashlib.sha256(json.dumps([config, SYSTEM, SCHEMA], sort_keys=True).encode())
             for f in frames:
@@ -189,7 +209,8 @@ def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=Tr
                 data = dict(**config, fingerprint=key, scene=graph, warnings=warnings, raw_scene=raw,
                             usage=usage, response_model=response.model)
                 save(dest, data)
-            regions = anchor_review.crops(graph, frames) if verify_boxes else {}
+            eligible = {k for k, v in select_objects(graph, frames).items() if v["status"] != "context"}
+            regions = anchor_review.crops(graph, frames, eligible) if verify_boxes else {}
             checks = None
             if regions:
                 try:
@@ -208,18 +229,24 @@ def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=Tr
                     data.pop("crop_checks", None)
                     checks = None
                     warnings.append(f"Crop verification failed ({type(exc).__name__}), using original boxes")
-            data.update(scene=graph, warnings=warnings, verify_boxes=verify_boxes,
+            selection = select_objects(graph, frames, regions)
+            candidates = [k for k, v in selection.items() if v["status"] == "candidate"]
+            if not candidates:
+                warnings.append("No reliable segmentation candidate")
+            elif any(v["status"] == "review" for v in selection.values()):
+                warnings.append("Some interactions need review")
+            data.update(scene=graph, warnings=warnings, selection=selection, verify_boxes=verify_boxes,
                         checked_ids=list(regions) if checks else [])
-            data["result_id"] = hashlib.sha256(json.dumps([key, graph, warnings, verify_boxes, checks],
+            data["result_id"] = hashlib.sha256(json.dumps([key, graph, warnings, verify_boxes, checks, selection],
                                                           sort_keys=True).encode()).hexdigest()
             save(dest, data)
-            preview(output/(video.stem+".jpg"), frames, graph)
+            preview(output/(video.stem+".jpg"), frames, graph, selection, regions, checks)
             summary.update(status="REVIEW" if data["warnings"] else "OK", action=graph["action"],
                            objects=[o["name"] for o in graph["objects"]], support=graph["support"],
                            warnings=data["warnings"], fingerprint=key, usage=data["usage"],
                            result_id=data["result_id"], checked_ids=data["checked_ids"],
                            target_frames=[f["frame"] for f in frames if f["target"]],
-                           phases=len(graph["phases"]))
+                           candidates=candidates, phases=len(graph["phases"]))
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             # Never serialize service exceptions, request bodies, credentials or tracebacks.

@@ -12,7 +12,7 @@ import numpy as np
 
 from real2sim_ego.semantics import run, sample_indices, _windows
 from real2sim_ego.anchor_review import crops, apply_checks
-from real2sim_ego.scene_graph import validate
+from real2sim_ego.scene_graph import validate, select_objects
 
 
 def scene():
@@ -42,7 +42,7 @@ def reply(data):
 class TestSemantics(unittest.TestCase):
     def test_sampling(self):
         for n, a, b in [(1, 0, 1), (500, 0, 500), (100, 0, 1), (100, 99, 100), (99, 43, 53)]:
-            for budget in range(3, 17):
+            for budget in range(3, 21):
                 ids = sample_indices(n, a, b, budget)
                 self.assertEqual(len(set(ids)), min(n, budget))
                 self.assertTrue({a, b-1} <= set(ids))
@@ -54,6 +54,48 @@ class TestSemantics(unittest.TestCase):
         self.assertEqual(sum(15 <= i < 85 for i in ids), 6)
         self.assertLess(ids[0], 13)
         self.assertGreater(ids[-1], 86)
+        self.assertEqual(sum(15 <= i < 85 for i in sample_indices(100, 15, 85, 20)), 18)
+
+    def test_contact_before_visibility(self):
+        frames = [dict(frame=2, target=True)]
+        g = scene()
+        g["phases"] = g["phases"][:1]
+        other = g["objects"][1]
+        other["roles"] = ["environment", "container"]
+        relation = g["phases"][0]["relations"][1]
+        relation.update(confidence="low", verb="contacts")
+        choices = select_objects(g, frames)
+        self.assertEqual(choices["o1"]["status"], "candidate")
+        self.assertEqual(choices["o2"]["status"], "context")
+        self.assertFalse(choices["o2"]["anchors"])
+        relation.update(confidence="high", verb="approaches")
+        self.assertEqual(select_objects(g, frames)["o2"]["status"], "context")
+        relation.update(subject="o1", verb="contacts")
+        self.assertEqual(select_objects(g, frames)["o2"]["reason"], "object_contact")
+        relation.update(subject="right_hand", verb="holds")
+        self.assertEqual(select_objects(g, frames)["o2"]["status"], "candidate")
+        other["name"] = "right hand"
+        self.assertEqual(select_objects(g, frames)["o2"]["status"], "context")
+
+    def test_unlocalized_part(self):
+        raw = scene()
+        raw["objects"][0]["anchors"] = []
+        raw["search_points"] = [dict(object_id="o1", frame=i, x=160, y=120) for i in (2, 7, 99)]
+        jpg = cv2.imencode(".jpg", np.zeros((240, 320, 3), np.uint8))[1].tobytes()
+        frames = [dict(frame=i, target=True, width=320, height=240, jpeg=jpg) for i in (2, 7)]
+        graph, warnings = validate(raw, frames)
+        self.assertIn("Ignored invalid zoom location", warnings)
+        regions = crops(graph, frames, {"o1"})
+        self.assertEqual(set(regions), {"o1_f2", "o1_f7"})
+        checks = [dict(id=k, evidence="part", verdict="visible", x1=172, y1=172, x2=212, y2=212)
+                  for k in regions]
+        checks[1].update(x1=0, y1=0, x2=20, y2=20)
+        apply_checks(graph, regions, dict(checks=checks))
+        self.assertEqual(graph["objects"][0]["anchors"],
+                         [dict(frame=2, x1=155, y1=115, x2=165, y2=125)])
+        decision = select_objects(graph, frames, regions)["o1"]
+        self.assertEqual(decision["status"], "review")
+        self.assertFalse(decision["anchors"])
 
     def test_timeline(self):
         frames = [dict(frame=i, target=i > 0, width=64, height=48) for i in (0, 2, 4, 5, 7)]
