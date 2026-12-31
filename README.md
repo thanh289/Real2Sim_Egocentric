@@ -12,7 +12,13 @@ Each scene JSON contains stable object IDs within a clip, roles, physical types,
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
 
-## P6.2 · Multi-object masks
+## P6.2.1 · Multi-object masks and hand identity
+
+Rerun NB1 and NB2 in fresh output directories. Existing NB0 and NB0b results can be reused. NB1 retains the sampled masks and up to three seed pairs. Seed ranking considers fragmentation, neighboring detections and target boundaries. It does not assume a hand's location in the image. Old NB1 files support only a single attempt.
+
+NB2 records seed choices, overlap and visibility in `hand_tracking`. Repeated overlap, missing evidence or apparent label swaps trigger another seed pair when available. A remaining conflict suppresses the weaker mask on the affected frames, or both masks when the identity is ambiguous. Inspect `suppressed_frames` alongside `final_visible`. A low final overlap alone does not demonstrate recovery.
+
+Single-seed review tracks can qualify with consistent motion, stable masks and sustained hand proximity. When a semantic object has no box, optional EgoHOS and background-relative motion proposals use separate IDs. Their identity remains unverified. `semantic_primary` names the highest-priority supported interaction object. `primary` is the compatible proxy for the legacy 3D pipeline. Either can be absent. Each audit includes a labeled MP4 when encoding succeeds.
 
 Run [NB1](notebooks/nb1_stage1_egohos.ipynb) on the exact NB0 videos. Attach NB0, NB1 and the matching NB0b output (6.1.2 or newer) to [NB2](notebooks/nb2_stage2_sam2_moge.ipynb). Use two T4s. NB2 reads a folder containing `semantic_report.json` or a diagnostics ZIP directly. No API credentials are used. Set BASELINE=True and use a new OUT_DIR for the original pipeline. Use a fresh output folder after changing inputs or code.
 

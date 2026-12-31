@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from real2sim_ego import multi_object as multi
+from real2sim_ego import multi_object as multi, hand_identity
 from real2sim_ego.utils.ego_motion import camera_path, motion_seeds, rank_track
 import gc
 import shutil
@@ -399,7 +399,7 @@ def main() -> None:
     # Prevent stale rigid outputs from being picked up after a new run returns
     # only 2D masks. Each shard owns a separate marker.
     marker = out_root/f"inputs_shard{args.shard_id}.json"
-    inputs = dict(mode="6.2" if scenes else "baseline", stage1=str(Path(args.stage1_dir).resolve()),
+    inputs = dict(mode="6.2.1" if scenes else "baseline", stage1=str(Path(args.stage1_dir).resolve()),
                   videos=[str(v.resolve()) for v in videos], config=str(cfg),
                   results=[scenes.index.get(v.name, {}).get("result_id") for v in videos] if scenes else [])
     if marker.exists():
@@ -449,16 +449,19 @@ def main() -> None:
             dump_frames_to_jpeg_dir(frames_rgb, tmp_dir)
 
             # 1. Track Left & Right Hands across 0..T-1 via SAM 2, then free VRAM
-            left_masks, right_masks = run_sam2_hands_bidirectional(
-                tmp_jpeg_dir=tmp_dir,
-                num_frames=T,
-                height=H,
-                width=W,
-                s1_arrays=s1_arrays,
-                s1_meta=s1_meta,
-                model_id=cfg.stage2_geometry.sam2_model_id,
-                device=args.device,
-            )
+            def propagate(arrays, meta):
+                return run_sam2_hands_bidirectional(
+                    tmp_jpeg_dir=tmp_dir, num_frames=T, height=H, width=W,
+                    s1_arrays=arrays, s1_meta=meta, model_id=cfg.stage2_geometry.sam2_model_id,
+                    device=args.device)
+
+            if scenes:
+                hands, hand_report = hand_identity.recover(s1_arrays, s1_meta, target, propagate)
+                left_masks, right_masks = hands
+                row.update(hand_attempts=len(hand_report["attempts"]), suppressed=hand_report["suppressed"])
+                multi.add_contact_prompts(plans, s1_arrays, hands, indices, target, frames_rgb)
+            else:
+                left_masks, right_masks = propagate(s1_arrays, s1_meta)
 
             from sam2.sam2_video_predictor import SAM2VideoPredictor
             if scenes:
@@ -477,15 +480,18 @@ def main() -> None:
                         _free_torch_vram()
                 else:
                     extra, report = multi.evaluate(plans, (), hands, target, indices)
-                report.update(video=vid.name, semantic_result_id=data["result_id"], action=data["scene"]["action"],
+                report.update(hand_tracking=hand_report, video=vid.name, semantic_result_id=data["result_id"], action=data["scene"]["action"],
                               height=H, width=W, fps=eff_fps)
-                row.update(primary=report["primary"], supported=report["supported"],
+                row.update(semantic_primary=report["semantic_primary"], primary=report["primary"], supported=report["supported"],
                            tracked=len(report["instance_ids"]))
                 # Preserve all 2D results independently of the legacy table/rigid pipeline.
-                save_stage_npz(audit/(vid.stem+".npz"), dict(extra,
+                seeds = {k: v for k, v in s1_arrays.items() if k.startswith(("hand_seed_", "hand_sample"))}
+                save_stage_npz(audit/(vid.stem+".npz"), dict(extra, **seeds,
                                left_masks_packed=np.packbits(left_masks, axis=-1),
                                right_masks_packed=np.packbits(right_masks, axis=-1)), report)
                 multi.audit_image(audit/(vid.stem+".jpg"), frames_rgb, hands, extra, report)
+                report["preview"] = multi.audit_video(audit/(vid.stem+".mp4"), frames_rgb, hands,
+                                                       extra, report, eff_fps)
                 (audit/(vid.stem+".json")).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
                 if not report["primary"]:
                     row["status"] = "MASKS_ONLY" if report["supported"] else "NO_SUPPORTED_TRACK"
@@ -609,6 +615,11 @@ def main() -> None:
         }
 
         s2_meta = dict(s1_meta)
+        if scenes:
+            chosen = hand_report["attempts"][hand_report["selected"]]
+            seeds = chosen["seeds"][::-1] if chosen["swap_suspected"] else chosen["seeds"]
+            for side, seed, count in zip(hand_identity.SIDES, seeds, hand_report["final_visible"]):
+                s2_meta[side+"_init_frame_idx"] = seed if count else -1
         s2_meta["camera_method"] = "static_pnp_v2"
         s2_meta["camera_quality"] = camera_quality
         if scenes:

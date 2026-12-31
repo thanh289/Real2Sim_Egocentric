@@ -10,6 +10,8 @@ Runs in an isolated legacy environment (mmcv-full==1.6.0 / MMSegmentation v0.x) 
 from __future__ import annotations
 
 import argparse
+import csv
+from real2sim_ego.hand_identity import collect_seed, rank_seeds, seed_inputs
 import atexit
 import shutil
 import tempfile
@@ -182,6 +184,7 @@ def process_video_stage1(
     max_long_side: int,
     sample_stride: int,
     min_obj_area_px: int,
+    manifest=None,
 ) -> Dict[str, object]:
     frames_rgb, eff_fps, orig_indices = read_video_frames(
         video_path, target_fps=target_fps, max_long_side=max_long_side
@@ -193,30 +196,18 @@ def process_video_stage1(
     best_contact_t = -1
     best_obj_mask = np.zeros((H, W), dtype=np.uint8)
 
-    best_left_area = 0
-    best_left_t = -1
-    best_left_mask = np.zeros((H, W), dtype=np.uint8)
-
-    best_right_area = 0
-    best_right_t = -1
-    best_right_mask = np.zeros((H, W), dtype=np.uint8)
-
+    target = np.ones(T, bool)
+    if manifest and "target_first_frame" in manifest:
+        indices = np.asarray(orig_indices)
+        target = (indices >= int(manifest["target_first_frame"])) & (indices < int(manifest["target_stop_frame"]))
+    samples, contacts = [], []
     stride = max(1, sample_stride)
     grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in frames_rgb]
 
     for t in range(0, T, stride):
         l_mask, r_mask, o_mask = adapter.predict_frame(frames_rgb[t])
 
-        l_area = int(np.count_nonzero(l_mask))
-        r_area = int(np.count_nonzero(r_mask))
-        if l_area > best_left_area and l_area >= 100:
-            best_left_area = l_area
-            best_left_t = t
-            best_left_mask = l_mask
-        if r_area > best_right_area and r_area >= 100:
-            best_right_area = r_area
-            best_right_t = t
-            best_right_mask = r_mask
+        samples.append(collect_seed(t, l_mask, r_mask))
 
         # Compute local dense optical-flow magnitude across [t-stride, t+stride] to detect which object is moving!
         t_prev = max(0, t - stride)
@@ -235,6 +226,7 @@ def process_video_stage1(
         if t < stride:
             score *= 0.45
         if score > 0:
+            contacts.append((t, np.packbits(touched_obj, axis=-1), score))
             contact_flags[t] = 1
             # Fill neighboring unsampled stride frames with tentative contact flag
             lo = max(0, t - sample_stride // 2)
@@ -253,8 +245,7 @@ def process_video_stage1(
         "height": int(H),
         "width": int(W),
         "contact_frame_idx": int(best_contact_t),
-        "left_init_frame_idx": int(best_left_t),
-        "right_init_frame_idx": int(best_right_t),
+        "hand_seed_version": "6.2.1",
         "has_valid_contact": bool(best_contact_t >= 0),
     }
 
@@ -263,11 +254,13 @@ def process_video_stage1(
         "contact_flags": contact_flags,
         "contact_obj_mask": best_obj_mask,
         "contact_obj_box_xyxy": mask_to_xyxy(best_obj_mask),
-        "left_hand_mask_init": best_left_mask,
-        "left_hand_box_xyxy": mask_to_xyxy(best_left_mask),
-        "right_hand_mask_init": best_right_mask,
-        "right_hand_box_xyxy": mask_to_xyxy(best_right_mask),
+        "contact_sample_frames": np.asarray([c[0] for c in contacts], np.int32),
+        "contact_samples_packed": np.asarray([c[1] for c in contacts], np.uint8).reshape(-1,H,(W+7)//8),
+        "contact_sample_scores": np.asarray([c[2] for c in contacts], np.float32),
+        **rank_seeds(samples, target),
     }
+    arrays, meta = seed_inputs(arrays, meta, arrays["hand_seed_pairs"][0])
+    meta["hand_seed_pairs"] = arrays["hand_seed_pairs"].tolist()
     save_stage_npz(out_npz_path, arrays=arrays, meta=meta)
     return meta
 
@@ -290,6 +283,12 @@ def main() -> None:
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
+    records = {}
+    manifest = Path(args.video_dir).parent/"targets.csv"
+    if manifest.is_file():
+        with manifest.open(encoding="utf-8-sig", newline="") as stream:
+            records = {Path(r["file"]).name: r for r in csv.DictReader(stream)}
+
     def process(vid, row):
         nonlocal adapter
         out_npz = out_root / f"{vid.stem}.npz"
@@ -304,11 +303,17 @@ def main() -> None:
             max_long_side=cfg.video.max_long_side,
             sample_stride=cfg.stage1_egohos.sample_stride,
             min_obj_area_px=cfg.stage1_egohos.min_obj_area_px,
+            manifest=records.get(vid.name),
         )
+        row["hand_seed_pairs"] = meta["hand_seed_pairs"]
         status = "OK" if meta["has_valid_contact"] else "NO_CONTACT"
         tqdm.write(f"[Stage 1] {vid.name}: {status} (contact_frame={meta['contact_frame_idx']})")
 
-    run_batch(videos, process, 1, args, out_root)
+    def can_resume(vid, path):
+        with np.load(path, allow_pickle=False) as data:
+            return "hand_seed_pairs" in data.files
+
+    run_batch(videos, process, 1, args, out_root, can_resume=can_resume)
 
 
 if __name__ == "__main__":

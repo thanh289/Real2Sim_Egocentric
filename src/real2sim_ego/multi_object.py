@@ -99,6 +99,66 @@ def proposals(data, indices, shape):
     return plans, target
 
 
+def add_contact_prompts(plans, arrays, hands, indices, target, frames):
+    """Test up to two additional hand-adjacent regions when semantics miss an anchor.
+
+    Keep separate IDs. Proximity is insufficient to name a previously unseen object.
+    """
+    missing = [p for p in plans if p["tier"] != "context" and not p["prompts"]]
+    if not missing and any(p["prompts"] for p in plans):
+        return
+    union = hands[0] | hands[1]
+    options = []
+    def offer(t, region, source, weight):
+        visible = region & ~union[t]
+        n, _, stats, _ = cv2.connectedComponentsWithStats(visible.astype(np.uint8))
+        for x,y,w,h,area in stats[1:n].tolist():
+            if area < 12 or area > .22*visible.size or min(w,h) < 3:
+                continue
+            box = [x,y,x+w,y+h]
+            pad = max(3, round(.018*min(visible.shape)))
+            neighborhood = np.s_[max(0,y-pad):y+h+pad,max(0,x-pad):x+w+pad]
+            nearby = [s for s,hand in enumerate(hands) if hand[t][neighborhood].any()]
+            if not nearby:
+                continue
+            match = any(a <= indices[t] <= b and (side == "unknown_hand" or
+                        ["left_hand","right_hand"].index(side) in nearby)
+                        for p in missing for a,b,side in p["expected"])
+            score = weight * (2 if match else 1) * min(1., area/100)
+            options.append((score, t, box, source))
+
+    for i,t in enumerate(arrays.get("contact_sample_frames", [])):
+        if target[t]:
+            mask = np.unpackbits(arrays["contact_samples_packed"][i], axis=-1,
+                                 count=union.shape[2]).astype(bool)
+            offer(int(t), mask, "egohos", 1 + min(1., arrays["contact_sample_scores"][i]/2000))
+    # Supplement contact masks with motion relative to the background. Sample
+    # a bounded number of image pairs independently of the presence of a table.
+    ts = np.flatnonzero(target)
+    for t in ts[np.linspace(0, len(ts)-1, min(6,len(ts))).round().astype(int)]:
+        if t == ts[-1] or not union[t].any():
+            continue
+        gray = [cv2.cvtColor(cv2.resize(f,None,fx=.5,fy=.5),cv2.COLOR_RGB2GRAY) for f in frames[t:t+2]]
+        flow = cv2.calcOpticalFlowFarneback(*gray,None,.5,3,13,2,5,1.1,0)
+        hand = cv2.resize(union[t].astype(np.uint8),gray[0].shape[::-1],interpolation=cv2.INTER_NEAREST)
+        near = cv2.dilate(hand,np.ones((21,21),np.uint8)).astype(bool)
+        if (~near).sum() < 100:
+            continue
+        speed = np.linalg.norm(flow-np.median(flow[~near],axis=0),axis=2)
+        moving = near & (hand == 0) & (speed > max(1.5,np.percentile(speed[~near],90)))
+        offer(int(t), cv2.resize(moving.astype(np.uint8),(union.shape[2],union.shape[1]),
+                                interpolation=cv2.INTER_NEAREST).astype(bool), "motion", 1.)
+    selected = set()
+    for _, t, box, source in sorted(options, reverse=True):
+        if source in selected:
+            continue
+        selected.add(source)
+        prompt = dict(t=t, source_frame=int(indices[t]), mapped_frame=int(indices[t]), box=box)
+        plans.append(dict(id="p"+str(len(selected)), name="unidentified "+source+" region",
+                          physical_type="unknown", roles=["other"], tier="review", reason=source,
+                          prompts=[prompt], expected=[], via=[]))
+
+
 def sam_tracks(predictor, directory, device, shape, plans):
     """Share decoded video features, isolate each object and seed in SAM's memory."""
     import torch
@@ -165,6 +225,10 @@ def assess(raw, hands, plan, prompt, target, indices):
     consistency = float(support/max(1, count))
     ratio = area[1:] / np.maximum(1, area[:-1])
     jumps = int(((ratio > 5) | (ratio < .2))[visible[1:] & visible[:-1] & target[1:] & target[:-1]].sum())
+    transitions = target[:-1] & target[1:] & visible[:-1] & visible[1:]
+    temporal_iou = float(np.median([
+        np.count_nonzero(mask[i] & mask[i+1])/max(1,np.count_nonzero(mask[i] | mask[i+1]))
+        for i in np.flatnonzero(transitions)])) if transitions.any() else 0.
     reasons = []
     if not visible[t] or fit < .06:
         reasons.append("poor_seed_fit")
@@ -180,7 +244,8 @@ def assess(raw, hands, plan, prompt, target, indices):
     stats = dict(score=round(float(score), 4), reasons=reasons, visible_frames=count,
                  seed_iou=round(float(fit), 4), hand_overlap=round(float(leakage), 4),
                  nearby_frames=hits.sum(0).tolist(), matched_frames=support,
-                 motion_agreement=round(agreement, 4), area_jumps=jumps)
+                 motion_agreement=round(agreement, 4), area_jumps=jumps,
+                 temporal_iou=round(temporal_iou,4), matched_pairs=int(pairs.any(1).sum()))
     return mask, proximity, stats
 
 
@@ -212,17 +277,25 @@ def evaluate(plans, tracks, hands, target, indices):
         plan["seed"] = prompt["t"]
         reasons = list(prompt["reasons"])
         if plan["tier"] == "review":
-            if plan.get("seed_agreement", 0) < .4 or prompt["seed_iou"] < .15:
+            single = (len(plan["prompts"]) == 1 and prompt["seed_iou"] >= .3
+                      and prompt["matched_frames"] >= 4 and prompt["matched_pairs"] >= 3
+                      and prompt["motion_agreement"] >= .55 and prompt["temporal_iou"] >= .45
+                      and prompt["hand_overlap"] < .3 and not prompt["area_jumps"])
+            if single:
+                plan["single_seed_evidence"] = True
+            elif plan.get("seed_agreement", 0) < .4 or prompt["seed_iou"] < .15:
                 reasons.append("weak_review_evidence")
             if "support" in plan["roles"] and not {"held","tool"}.intersection(plan["roles"]):
                 reasons.append("possible_support")
         if plan["reason"] == "object_contact" and not plan["expected"]:
             reasons.append("indirect_only")
+        if plan["roles"] == ["other"] and plan["reason"] not in ("egohos","motion"):
+            reasons.append("incidental_item")
         plan.update(status="REVIEW" if reasons else "SUPPORTED", issues=reasons)
         if not reasons:
             ranked.append(plan)
-    ranked.sort(key=lambda p: (p["tier"] == "candidate", bool({"held","tool"} & set(p["roles"])),
-                               "target" in p["roles"], best[p["id"]][2]["score"]), reverse=True)
+    ranked.sort(key=lambda p: ("target" in p["roles"], "tool" in p["roles"], "held" in p["roles"],
+                               p["tier"] == "candidate", best[p["id"]][2]["score"]), reverse=True)
     accepted = []
     for plan in ranked:
         key = plan["id"]
@@ -255,7 +328,11 @@ def evaluate(plans, tracks, hands, target, indices):
                 accepted.append(key)
                 break
     ids = list(best)
-    primary = next((k for k in accepted if k in direct and by_id[k]["physical_type"]
+    semantic = next((k for k in accepted if "target" in by_id[k]["roles"]), None)
+    if semantic is None:
+        semantic = next((k for k in accepted if {"tool","held"} & set(by_id[k]["roles"])), None)
+    primary = next((k for k in accepted if k in direct and by_id[k]["reason"] not in ("motion","egohos")
+                    and by_id[k]["physical_type"]
                     in ("rigid", "mixed", "unknown")), None)
     shape = hands[0].shape
     packed = np.empty((len(ids), *shape[:2], (shape[2]+7)//8), np.uint8)
@@ -265,13 +342,68 @@ def evaluate(plans, tracks, hands, target, indices):
         proximity[i] = best[key][1]
     arrays = dict(instance_masks_packed=packed, instance_hand_near=proximity,
                   orig_frame_indices=indices, target_mask=target)
-    report = dict(version="6.2", objects=plans, instance_ids=ids, supported=accepted, primary=primary)
+    report = dict(version="6.2.1", objects=plans, instance_ids=ids, supported=accepted,
+                  semantic_primary=semantic, primary=primary)
     return arrays, report
 
 
 def unpack(arrays, report, key, width):
     i = report["instance_ids"].index(key)
     return np.unpackbits(arrays["instance_masks_packed"][i], axis=-1, count=width).astype(bool)
+
+
+def _overlay(t, frames, hands, arrays, report):
+    ids = report["instance_ids"]
+    image = cv2.cvtColor(frames[t], cv2.COLOR_RGB2BGR)
+    for hand, color in zip(hands, ((130,210,60), (255,150,60))):
+        contours = cv2.findContours(hand[t].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        cv2.drawContours(image, contours, -1, color, 1)
+    for j, key in enumerate(ids):
+        mask = np.unpackbits(arrays["instance_masks_packed"][j,t], axis=-1, count=image.shape[1])
+        if not mask.any():
+            continue
+        color = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[j*47%180,190,255]]]), cv2.COLOR_HSV2BGR)[0,0])
+        supported = key in report["supported"]
+        if supported:
+            pixels = mask.astype(bool)
+            image[pixels] = .65*image[pixels]+.35*np.array(color)
+        contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        cv2.drawContours(image, contours, -1, color, 2 if supported else 1)
+        x, y, _, _ = cv2.boundingRect(max(contours, key=cv2.contourArea))
+        label = key if supported else key+"?"
+        pos = (min(x,image.shape[1]-54),max(20,y-4))
+        for ink, thick in [((0,0,0),4),(color,2)]:
+            cv2.putText(image, label, pos, 0, .65, ink, thick, cv2.LINE_AA)
+    h, w = image.shape[:2]
+    tile = cv2.resize(image,(576, 2*round(288*h/w)))
+    tile = cv2.copyMakeBorder(tile,32,0,0,0,cv2.BORDER_CONSTANT)
+    label = f"f{arrays['orig_frame_indices'][t]}   " + ("TARGET" if arrays["target_mask"][t] else "context")
+    label += "  L:green R:blue"
+    if t in report.get("hand_tracking", {}).get("suppressed_frames", []):
+        label += "  conflict"
+    cv2.putText(tile,label,(8,23),0,.6,(230,230,230),1)
+    return tile
+
+
+def audit_video(path, frames, hands, arrays, report, fps):
+    """Stream the same labeled masks at the sampled FPS, including padding."""
+    writer = None
+    try:
+        for t in range(len(frames)):
+            tile = _overlay(t, frames, hands, arrays, report)
+            if writer is None:
+                height, width = tile.shape[:2]
+                writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"),
+                                         float(fps), (width, height))
+                if not writer.isOpened():
+                    return "encoder_unavailable"
+            writer.write(tile)
+    except cv2.error as error:
+        return str(error)
+    finally:
+        if writer is not None:
+            writer.release()
+    return path.name if path.exists() and path.stat().st_size else "write_failed"
 
 
 def audit_image(path, frames, hands, arrays, report):
@@ -283,31 +415,7 @@ def audit_image(path, frames, hands, arrays, report):
     selected.update(valid[np.linspace(0, len(valid)-1, min(6,len(valid))).round().astype(int)])
     tiles = []
     for t in sorted(selected):
-        image = cv2.cvtColor(frames[t], cv2.COLOR_RGB2BGR)
-        for hand, color in zip(hands, ((130,210,60), (255,150,60))):
-            contours = cv2.findContours(hand[t].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-            cv2.drawContours(image, contours, -1, color, 1)
-        for j, key in enumerate(ids):
-            mask = np.unpackbits(arrays["instance_masks_packed"][j,t], axis=-1, count=image.shape[1])
-            if not mask.any():
-                continue
-            color = tuple(int(c) for c in cv2.cvtColor(np.uint8([[[j*47%180,190,255]]]), cv2.COLOR_HSV2BGR)[0,0])
-            supported = key in report["supported"]
-            if supported:
-                pixels = mask.astype(bool)
-                image[pixels] = .65*image[pixels]+.35*np.array(color)
-            contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-            cv2.drawContours(image, contours, -1, color, 2 if supported else 1)
-            x, y, _, _ = cv2.boundingRect(max(contours, key=cv2.contourArea))
-            label = key if supported else key+"?"
-            pos = (min(x,image.shape[1]-54),max(20,y-4))
-            for ink, thick in [((0,0,0),4),(color,2)]:
-                cv2.putText(image, label, pos, 0, .65, ink, thick, cv2.LINE_AA)
-        h, w = image.shape[:2]
-        tile = cv2.resize(image,(576, round(576*h/w)))
-        tile = cv2.copyMakeBorder(tile,32,0,0,0,cv2.BORDER_CONSTANT)
-        label = f"f{arrays['orig_frame_indices'][t]}   " + ("TARGET" if arrays["target_mask"][t] else "context")
-        cv2.putText(tile,label,(8,23),0,.6,(230,230,230),1)
+        tile = _overlay(t, frames, hands, arrays, report)
         tiles.append(tile)
     if len(tiles)%2:
         tiles.append(np.zeros_like(tiles[0]))
