@@ -12,16 +12,20 @@ import cv2
 import numpy as np
 
 from .scene_graph import SCHEMA, SYSTEM, request, validate
+from . import anchor_review
 
 
 def sample_indices(n, start, stop, budget):
     if not 0 <= start < stop <= n or not 3 <= budget <= 16:
         raise ValueError("Expected valid NB0 frame range and 3..16 samples")
-    # Reserve a little context, prioritizing the first/last and interior target frames.
-    margin = min(budget // 4, max(0, (budget - 3) // 2))
-    left, right = min(margin, start), min(margin, n-stop)
+    # Keep at most one sample per context side unless the target is very short.
+    left = int(budget >= 5 and start > 0)
+    right = int(budget >= 5 and stop < n)
     count = min(stop-start, budget-left-right)
     ids = set(np.linspace(start, stop-1, count).round().astype(int).tolist())
+    for side in (range(start-1, max(-1, start-16), -1), range(stop, min(n, stop+15))):
+        if side and len(ids) < budget:
+            ids.add(side[len(side)//2])
     for offset in range(1, budget+1):
         for idx in (start-offset, stop+offset-1):
             if len(ids) < budget and 0 <= idx < n:
@@ -29,11 +33,23 @@ def sample_indices(n, start, stop, budget):
     return sorted(ids)
 
 
+def _windows(ids, a, b):
+    """Disjoint search windows. Preserve exact target endpoints and never cross into padding."""
+    candidates = {}
+    for j, t in enumerate(ids):
+        radius = 0
+        if a < t < b-1:
+            radius = min(4, (t-ids[j-1]-1)//2, (ids[j+1]-t-1)//2)
+        for i in range(t-radius, t+radius+1):
+            candidates[i] = t
+    return candidates
+
+
 def extract(video, row, budget):
     n, a, b = (int(row[k]) for k in ("output_frames", "target_first_frame", "target_stop_frame"))
-    wanted = set(sample_indices(n, a, b, budget))
+    wanted = _windows(sample_indices(n, a, b, budget), a, b)
     cap = cv2.VideoCapture(str(video))
-    frames = []
+    best = {}
     try:
         for i in range(n):
             if not cap.grab():
@@ -47,13 +63,20 @@ def extract(video, row, budget):
             if max(h, w) > 960:
                 scale = 960 / max(h, w)
                 image = cv2.resize(image, (round(w*scale), round(h*scale)), interpolation=cv2.INTER_AREA)
-            ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 93])
-            if not ok:
-                raise ValueError("JPEG encoding failed")
-            frames.append(dict(frame=i, target=a <= i < b, width=image.shape[1], height=image.shape[0],
-                               original_width=w, original_height=h, jpeg=buf.tobytes()))
+            center = wanted[i]
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            score = cv2.Laplacian(gray, cv2.CV_32F).var() / (1 + .08*abs(i-center))
+            if center not in best or (score, -abs(i-center)) > best[center][:2]:
+                best[center] = (score, -abs(i-center), i, image, w, h)
         if cap.grab():
             raise ValueError("Video longer than NB0 manifest")
+        frames = []
+        for center, (_, _, i, image, w, h) in sorted(best.items()):
+            ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if not ok:
+                raise ValueError("JPEG encoding failed")
+            frames.append(dict(frame=i, nominal_frame=center, target=a <= i < b, width=image.shape[1], height=image.shape[0],
+                               original_width=w, original_height=h, jpeg=buf.tobytes()))
     finally:
         cap.release()
     return frames
@@ -110,7 +133,7 @@ def load_rows(root):
 
 
 def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=True,
-        limit=None, refresh=False):
+        limit=None, refresh=False, verify_boxes=True):
     root, output = Path(root), Path(output)
     rows = load_rows(root)
     if limit is not None and (type(limit) is not int or limit < 1):
@@ -132,7 +155,7 @@ def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=Tr
             frames = extract(video, row, budget)
             caption = row.get("target_caption", "") if use_caption else ""
             meta = [{k: v for k, v in f.items() if k != "jpeg"} for f in frames]
-            config = dict(version="6.1", model=model, manifest=row, frames=meta,
+            config = dict(version="6.1.1", model=model, manifest=row, frames=meta,
                           use_caption=use_caption, budget=budget)
             digest = hashlib.sha256(json.dumps([config, SYSTEM, SCHEMA], sort_keys=True).encode())
             for f in frames:
@@ -144,7 +167,7 @@ def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=Tr
                     old = json.loads(dest.read_text(encoding="utf8"))
                     if (old["fingerprint"] == key and isinstance(old.get("warnings"), list)
                             and isinstance(old.get("usage"), dict)):
-                        graph, warnings = validate(old["scene"], frames)
+                        graph, warnings = validate(old["raw_scene"], frames)
                         data = old
                         summary["cached"] = True
                 except (ValueError, TypeError, KeyError):
@@ -156,14 +179,47 @@ def run(root, output, client, model="claude-haiku-5-5", budget=8, use_caption=Tr
                 if response.stop_reason != "end_turn":
                     raise ValueError(f"Claude stopped: {response.stop_reason}")
                 raw = json.loads("".join(b.text for b in response.content if b.type == "text"))
-                graph, warnings = validate(raw, frames)
-                data = dict(**config, fingerprint=key, scene=graph, warnings=warnings,
+                try:
+                    graph, warnings = validate(raw, frames)
+                except ValueError:
+                    invalid = output/(video.stem+".invalid.json")
+                    save(invalid, dict(**config, raw=raw, usage=usage))
+                    summary["diagnostic"] = invalid.name
+                    raise
+                data = dict(**config, fingerprint=key, scene=graph, warnings=warnings, raw_scene=raw,
                             usage=usage, response_model=response.model)
                 save(dest, data)
+            regions = anchor_review.crops(graph, frames) if verify_boxes else {}
+            checks = None
+            if regions:
+                try:
+                    checks = data.get("crop_checks")
+                    if checks is None:
+                        answer = anchor_review.ask(client, model, regions)
+                        data["crop_usage"] = dict(input_tokens=answer.usage.input_tokens,
+                                                  output_tokens=answer.usage.output_tokens)
+                        tokens.update(data["crop_usage"])
+                        if answer.stop_reason != "end_turn":
+                            raise ValueError("Incomplete crop response")
+                        checks = json.loads("".join(b.text for b in answer.content if b.type == "text"))
+                    warnings.extend(anchor_review.apply_checks(graph, regions, checks))
+                    data["crop_checks"] = checks
+                except Exception as exc:
+                    data.pop("crop_checks", None)
+                    checks = None
+                    warnings.append(f"Crop verification failed ({type(exc).__name__}), using original boxes")
+            data.update(scene=graph, warnings=warnings, verify_boxes=verify_boxes,
+                        checked_ids=list(regions) if checks else [])
+            data["result_id"] = hashlib.sha256(json.dumps([key, graph, warnings, verify_boxes, checks],
+                                                          sort_keys=True).encode()).hexdigest()
+            save(dest, data)
             preview(output/(video.stem+".jpg"), frames, graph)
             summary.update(status="REVIEW" if data["warnings"] else "OK", action=graph["action"],
                            objects=[o["name"] for o in graph["objects"]], support=graph["support"],
-                           warnings=data["warnings"], fingerprint=key, usage=data["usage"])
+                           warnings=data["warnings"], fingerprint=key, usage=data["usage"],
+                           result_id=data["result_id"], checked_ids=data["checked_ids"],
+                           target_frames=[f["frame"] for f in frames if f["target"]],
+                           phases=len(graph["phases"]))
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             # Never serialize service exceptions, request bodies, credentials or tracebacks.
