@@ -99,30 +99,10 @@ class EgoHOSAdapter:
         root = Path(egohos_root) / "mmsegmentation"
         work_dirs = root / "work_dirs"
 
-        hands_dir = self._find_subdir(work_dirs, ["seg_twohands_ccda", "seg_twohands"])
-        obj1_dir = self._find_subdir(
-            work_dirs,
-            ["twohands_cb_to_obj1_ccda", "twohands_to_obj1_ccda", "seg_obj1_ccda", "obj1"],
-        )
-        cb_dir = self._find_subdir_optional(work_dirs, ["twohands_to_cb_ccda", "to_cb"])
-
-        self.hand_model = init_segmentor(
-            str(self._find_file(hands_dir, "*.py")),
-            str(self._find_file(hands_dir, "*.pth")),
-            device=device,
-        )
-        self.cb_model = None
-        if cb_dir is not None and "cb" in obj1_dir.name:
-            self.cb_model = init_segmentor(
-                str(self._find_file(cb_dir, "*.py")),
-                str(self._find_file(cb_dir, "*.pth")),
-                device=device,
-            )
-        self.obj1_model = init_segmentor(
-            str(self._find_file(obj1_dir, "*.py")),
-            str(self._find_file(obj1_dir, "*.pth")),
-            device=device,
-        )
+        hands, cb, obj = self.checkpoints(work_dirs)
+        self.hand_model = init_segmentor(*map(str, hands), device=device)
+        self.cb_model = init_segmentor(*map(str, cb), device=device) if cb else None
+        self.obj1_model = init_segmentor(*map(str, obj), device=device)
 
         # EgoHOS custom encoder_decoder.py resolves `pred_twohands` & `pred_cb` relative to img_file path
         self._tmp_root = Path(tempfile.mkdtemp(prefix="egohos_cascade_"))
@@ -133,6 +113,17 @@ class EgoHOSAdapter:
         self._hands_dir.mkdir(parents=True, exist_ok=True)
         self._cb_dir.mkdir(parents=True, exist_ok=True)
         atexit.register(lambda p=self._tmp_root: shutil.rmtree(p, ignore_errors=True))
+
+    @classmethod
+    def checkpoints(cls, work_dirs):
+        def pair(folder):
+            return cls._find_file(folder, "*.py"), cls._find_file(folder, "*.pth")
+
+        hands = cls._find_subdir(work_dirs, ["seg_twohands_ccda", "seg_twohands"])
+        obj = cls._find_subdir(work_dirs, [
+            "twohands_cb_to_obj1_ccda", "twohands_to_obj1_ccda", "seg_obj1_ccda", "obj1"])
+        cb = cls._find_subdir(work_dirs, ["twohands_to_cb_ccda", "to_cb"]) if "cb" in obj.name else None
+        return pair(hands), pair(cb) if cb else None, pair(obj)
 
     @staticmethod
     def _find_subdir_optional(parent: Path, candidates: list[str]) -> Optional[Path]:

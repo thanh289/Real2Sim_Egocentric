@@ -32,12 +32,6 @@ fi
 "${PIP}" install -q -e "${EGOHOS_DIR}/mmsegmentation"
 "${PIP}" install -q --no-deps -e "${REPO_ROOT}"
 
-if [ ! -d "${EGOHOS_DIR}/mmsegmentation/work_dirs" ]; then
-  echo "[NB1 Setup] Downloading EgoHOS pretrained checkpoints..."
-  pushd "${EGOHOS_DIR}/mmsegmentation" >/dev/null
-  "${CONDA_DIR}/bin/gdown" --fuzzy "https://drive.google.com/file/d/1DEJBeQ3cR1q7cjjzwDUIQVSoptT-y9U7/view?usp=drive_link" -O work_dirs.zip
-  unzip -q work_dirs.zip && rm -f work_dirs.zip
-  popd >/dev/null
-fi
+"${PY}" "${REPO_ROOT}/scripts/prepare_egohos_weights.py" "${EGOHOS_DIR}/mmsegmentation"
 
 echo "[NB1 Setup] Ready! Run Stage 1 using: ${PY} -m real2sim_ego.stages.stage1_egohos ..."
