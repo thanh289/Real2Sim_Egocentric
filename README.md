@@ -2,6 +2,16 @@
 
 Minimal-agent, high-throughput **Real2Sim** pipeline tailored for **egocentric RGB human manipulation videos**. Instead of spending hours per clip reconstructing an entire room via iterative VLM/coding agents, this repository reconstructs **only the tabletop plane (`z = 0`), the two interacting human hands (4D MANO), and the active touched object** as clean, collision-stable **MuJoCo (MJCF `.xml`)** simulation scenes.
 
+## P6.1 · Optional scene analysis before GPU inference
+
+1. Run [NB0](notebooks/nb0_prepare_target_clips.ipynb) to prepare a private dataset containing both `targets.csv` and `target_clips/`. Defaults select ten clips with 0.5 seconds of context on each side. Selection is independent of model prompts.
+2. Run [NB0b](notebooks/nb0b_semantics.ipynb) on CPU with Internet and Kaggle Secret `ANTHROPIC_API_KEY`. The notebook pulls this repository. Use only data cleared for processing by Anthropic. Each request sends sampled JPEGs and, by default, a caption. Set `LIMIT = 1` for a cost check. Keep outputs private.
+3. Inspect `semantic_diagnostics.zip`. The current run's index is `semantic_report.json`. Use only entries marked OK or REVIEW with matching fingerprints. OK indicates structural checks passed. Verify predictions visually. REVIEW includes uncertain or missing evidence. Reruns reuse valid results within the same output directory.
+
+Each scene JSON contains stable object IDs within a clip, roles, physical types, support evidence and phase relations. Phase bounds are inclusive sampled frame indices in NB0 video space. NB0 CSV target stops are exclusive. Anchors use JPEG pixels with exclusive bottom-right bounds. Match via `frames[].frame`, scale using the image dimensions and map to the downstream sampled frame before segmentation. Anchors are sparse hypotheses. NB1–NB4 still run the single-object baseline independently.
+
+Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
+
 ## Pipeline Architecture (V1 — Optimized for `VS Code -> GitHub -> Kaggle 2x Tesla T4`)
 
 | Stage | Kaggle Notebook | Core Models / Algorithms | Function (1-line summary) | Peak VRAM |
