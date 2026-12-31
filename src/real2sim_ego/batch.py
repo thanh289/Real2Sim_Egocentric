@@ -66,7 +66,7 @@ def write_report(path, rows):
     return report
 
 
-def run_batch(videos, worker, stage, args, root):
+def run_batch(videos, worker, stage, args, root, can_resume=None):
     shard = args.shard_id if args else 0
     suffix = f"_shard{shard}" if args and args.num_shards > 1 else ""
     path = root / f"stage{stage}_report{suffix}.json"
@@ -75,7 +75,9 @@ def run_batch(videos, worker, stage, args, root):
     for vid in tqdm(videos, desc=f"Stage {stage} (shard {shard})"):
         row = dict(video=vid.name, status="OK")
         try:
-            if args and not args.overwrite and complete(root/(vid.stem+".npz"), stage):
+            output = root/(vid.stem+".npz")
+            if (args and not args.overwrite and complete(output, stage)
+                    and (can_resume is None or can_resume(vid, output))):
                 row["status"] = "RESUMED"
             else:
                 worker(vid, row)

@@ -1,17 +1,10 @@
-"""Stage 2 (Notebook 2): 3D- & Motion-Grounded Single-Instance SAM 2 Tracking + MoGe-2 Table Plane (z=0).
-
-Key architectural pipeline (eliminating EgoHOS multi-object merging & idle-hand false positives):
-1. Pass 1 (`SAM 2` Hands Only): Propagates left & right hand masks (`obj_id=2, 3`) from Stage 1 across
-   all frames `0..T-1`, then unloads SAM 2 so peak VRAM stays ~3-4 GB on a Tesla T4.
-2. Pass 2 (`MoGe-2` Metric 3D + RANSAC `z = 0` Table Plane): Computes metric pointmaps, stabilizes every
-   frame `t` to the `z = 0` tabletop plane, and extracts Frame-0 3D elevation `pts_world_0` + per-frame
-   height maps `z_world_maps` above the table, then unloads MoGe-2.
-3. Rank frame-zero and interaction-frame SAM tracks with static-background PnP.
-"""
-
+"""Stage 2. Optional P6.2 semantic tracking before geometry, or legacy single-object discovery."""
 from __future__ import annotations
 
 import argparse
+import csv
+import json
+from real2sim_ego import multi_object as multi
 from real2sim_ego.utils.ego_motion import camera_path, motion_seeds, rank_track
 import gc
 import shutil
@@ -116,6 +109,7 @@ def run_sam2_hands_bidirectional(
                         right_masks[f_idx] = m
 
             if max_f > 0:
+                del state_fwd
                 state_bwd = predictor.init_state(video_path=str(tmp_jpeg_dir))
                 _register_hands(state_bwd)
                 for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
@@ -382,6 +376,7 @@ def main() -> None:
     parser.add_argument("--video_dir", type=str, required=True)
     parser.add_argument("--stage1_dir", type=str, required=True)
     parser.add_argument("--out_dir", type=str, required=True)
+    parser.add_argument("--semantics", type=Path, help="NB0b ZIP or directory containing semantic_report.json")
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--num_shards", type=int, default=1)
@@ -393,6 +388,26 @@ def main() -> None:
     videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+
+    scenes = multi.Scenes(args.semantics) if args.semantics else None
+    audit = out_root/"audit"
+    if scenes:
+        audit.mkdir(exist_ok=True)
+        manifest_path = Path(args.video_dir).parent/"targets.csv"
+        with manifest_path.open(encoding="utf-8-sig", newline="") as stream:
+            manifest = {Path(r["file"]).name: r for r in csv.DictReader(stream)}
+    # Prevent stale rigid outputs from being picked up after a new run returns
+    # only 2D masks. Each shard owns a separate marker.
+    marker = out_root/f"inputs_shard{args.shard_id}.json"
+    inputs = dict(mode="6.2" if scenes else "baseline", stage1=str(Path(args.stage1_dir).resolve()),
+                  videos=[str(v.resolve()) for v in videos], config=str(cfg),
+                  results=[scenes.index.get(v.name, {}).get("result_id") for v in videos] if scenes else [])
+    if marker.exists():
+        if json.loads(marker.read_text(encoding="utf8")) != inputs:
+            raise ValueError("Stage 2 inputs changed. Choose a fresh OUT_DIR.")
+    elif scenes and any((out_root/(v.stem+".npz")).exists() for v in videos):
+        raise ValueError("Found older Stage 2 outputs. Choose a fresh OUT_DIR.")
+    marker.write_text(json.dumps(inputs), encoding="utf8")
 
     def process(vid, row):
         s1_path = Path(args.stage1_dir) / f"{vid.stem}.npz"
@@ -412,11 +427,23 @@ def main() -> None:
             row.update(status="NO_VALID_HAND", reason="No Stage 1 detection")
             return
 
-        frames_rgb, eff_fps, _ = read_video_frames(
+        frames_rgb, eff_fps, indices = read_video_frames(
             vid, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
         )
         T, H, W, _ = frames_rgb.shape
 
+        if scenes:
+            if (s1_meta["video_name"] != vid.stem or not np.array_equal(indices, s1_arrays["orig_frame_indices"])
+                    or (H,W) != (s1_meta["height"], s1_meta["width"])):
+                raise ValueError("NB1 video dimensions or frame indices mismatch")
+            if vid.name not in manifest:
+                raise ValueError("Video missing from targets.csv")
+            try:
+                data = scenes.load(vid, manifest[vid.name])
+            except FileNotFoundError as exc:
+                row.update(status="MISSING_INPUT", reason=str(exc))
+                return
+            plans, target = multi.proposals(data, indices, (H,W))
         tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_frames_"))
         try:
             dump_frames_to_jpeg_dir(frames_rgb, tmp_dir)
@@ -433,6 +460,44 @@ def main() -> None:
                 device=args.device,
             )
 
+            from sam2.sam2_video_predictor import SAM2VideoPredictor
+            if scenes:
+                hands = left_masks, right_masks
+                if any(p["prompts"] for p in plans):
+                    predictor = SAM2VideoPredictor.from_pretrained(
+                        cfg.stage2_geometry.sam2_model_id, device=args.device).to(args.device).eval()
+                    try:
+                        tracks = multi.sam_tracks(predictor, tmp_dir, args.device, (T,H,W), plans)
+                        try:
+                            extra, report = multi.evaluate(plans, tracks, hands, target, indices)
+                        finally:
+                            tracks.close()
+                    finally:
+                        del predictor
+                        _free_torch_vram()
+                else:
+                    extra, report = multi.evaluate(plans, (), hands, target, indices)
+                report.update(video=vid.name, semantic_result_id=data["result_id"], action=data["scene"]["action"],
+                              height=H, width=W, fps=eff_fps)
+                row.update(primary=report["primary"], supported=report["supported"],
+                           tracked=len(report["instance_ids"]))
+                # Preserve all 2D results independently of the legacy table/rigid pipeline.
+                save_stage_npz(audit/(vid.stem+".npz"), dict(extra,
+                               left_masks_packed=np.packbits(left_masks, axis=-1),
+                               right_masks_packed=np.packbits(right_masks, axis=-1)), report)
+                multi.audit_image(audit/(vid.stem+".jpg"), frames_rgb, hands, extra, report)
+                (audit/(vid.stem+".json")).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
+                if not report["primary"]:
+                    row["status"] = "MASKS_ONLY" if report["supported"] else "NO_SUPPORTED_TRACK"
+                    return
+                obj_masks = multi.unpack(extra, report, report["primary"], W)
+                primary_index = report["instance_ids"].index(report["primary"])
+                hand_contact = extra["instance_hand_near"][primary_index]
+                camera_exclusion = obj_masks.copy()
+                for key in report["supported"]:
+                    if key != report["primary"]:
+                        camera_exclusion |= multi.unpack(extra, report, key, W)
+
             # 2. Run MoGe-2 across 0..T-1 to lock z=0 table plane & obtain 3D tabletop height maps, then free VRAM
             moge_model = load_moge2_model(cfg.stage2_geometry.moge_model_id, device=args.device)
             try:
@@ -448,49 +513,50 @@ def main() -> None:
                 del moge_model
                 _free_torch_vram()
 
-            # 3. Discover the single moved 3D tabletop object at unoccluded Frame 0!
-            prompt = discover_moved_object_prompt_frame0(
-                frames_rgb=frames_rgb,
-                left_hand_masks=left_masks,
-                right_hand_masks=right_masks,
-                table_inliers_0=geom["table_inliers_0"],
-                pts_world_0=pts_world_0,
-                z_world_maps=z_world_maps,
-                fallback_contact_mask=None,
-            )
-
-            from sam2.sam2_video_predictor import SAM2VideoPredictor
             plane_poses = geom["T_world_from_cam"].copy()
             camera_path(frames_rgb, left_masks | right_masks, geom, plane_poses)
-            proposals = [(0, prompt)]
-            for _, t, x, y, box, neg, pixels in motion_seeds(
-                    frames_rgb, left_masks, right_masks, z_world_maps, geom, details=True):
-                component = np.zeros((H,W), np.uint8)
-                component[pixels] = 1
-                component = cv2.dilate(component, np.ones((3,3),np.uint8))
-                proposals.append((t, Frame0ObjectPrompt(
-                    np.array([[x,y]], np.float32), np.asarray(neg, np.float32).reshape(-1,2),
-                    np.array(box,np.float32), component.astype(bool), component.astype(np.float32))))
-            predictor = SAM2VideoPredictor.from_pretrained(
-                cfg.stage2_geometry.sam2_model_id, device=args.device).to(args.device).eval()
-            scores = []
-            best = -1.
-            try:
-                for anchor, candidate in proposals:
-                    raw = run_sam2_single_object_from_frame0(
-                        tmp_dir, T, H, W, candidate, cfg.stage2_geometry.sam2_model_id,
-                        args.device, anchor, predictor)
-                    masks = raw & ~(left_masks | right_masks)
-                    score, touches = rank_track(masks, left_masks, right_masks, geom)
-                    scores.append(round(score, 6))
-                    if score > best:
-                        best, obj_masks, hand_contact = score, masks, touches
-                        selected = len(scores)-1
-            finally:
-                del predictor
-                _free_torch_vram()
+            if not scenes:
+                # 3. Discover the single moved 3D tabletop object at unoccluded Frame 0!
+                prompt = discover_moved_object_prompt_frame0(
+                    frames_rgb=frames_rgb,
+                    left_hand_masks=left_masks,
+                    right_hand_masks=right_masks,
+                    table_inliers_0=geom["table_inliers_0"],
+                    pts_world_0=pts_world_0,
+                    z_world_maps=z_world_maps,
+                    fallback_contact_mask=None,
+                )
+
+                proposals = [(0, prompt)]
+                for _, t, x, y, box, neg, pixels in motion_seeds(
+                        frames_rgb, left_masks, right_masks, z_world_maps, geom, details=True):
+                    component = np.zeros((H,W), np.uint8)
+                    component[pixels] = 1
+                    component = cv2.dilate(component, np.ones((3,3),np.uint8))
+                    proposals.append((t, Frame0ObjectPrompt(
+                        np.array([[x,y]], np.float32), np.asarray(neg, np.float32).reshape(-1,2),
+                        np.array(box,np.float32), component.astype(bool), component.astype(np.float32))))
+                predictor = SAM2VideoPredictor.from_pretrained(
+                    cfg.stage2_geometry.sam2_model_id, device=args.device).to(args.device).eval()
+                scores = []
+                best = -1.
+                try:
+                    for anchor, candidate in proposals:
+                        raw = run_sam2_single_object_from_frame0(
+                            tmp_dir, T, H, W, candidate, cfg.stage2_geometry.sam2_model_id,
+                            args.device, anchor, predictor)
+                        masks = raw & ~(left_masks | right_masks)
+                        score, touches = rank_track(masks, left_masks, right_masks, geom)
+                        scores.append(round(score, 6))
+                        if score > best:
+                            best, obj_masks, hand_contact = score, masks, touches
+                            selected = len(scores)-1
+                finally:
+                    del predictor
+                    _free_torch_vram()
+                camera_exclusion = obj_masks
             refined = dict(geom)
-            camera_path(frames_rgb, left_masks | right_masks | obj_masks, refined, plane_poses)
+            camera_path(frames_rgb, left_masks | right_masks | camera_exclusion, refined, plane_poses)
             # A large occluder may leave too few static landmarks. Keep the more complete path.
             improved = np.count_nonzero(refined["camera_inliers"]) >= np.count_nonzero(geom["camera_inliers"])
             if improved and np.any(geom["camera_inliers"]):
@@ -504,8 +570,9 @@ def main() -> None:
                 median_error_px=float(np.median(geom["camera_error_px"][ok])) if ok.any() else None,
                 median_inlier_ratio=float(np.median(geom["camera_ratio"][ok])) if ok.any() else None)
             tqdm.write(f"[Camera] {vid.stem}: {camera_quality}")
-            tqdm.write(f"[P0] {vid.name} scores={scores} selected={selected} "
-                       f"PnP={np.count_nonzero(geom['camera_inliers'])}/{T-1}")
+            if not scenes:
+                tqdm.write(f"[P0] {vid.name} scores={scores} selected={selected} "
+                           f"PnP={np.count_nonzero(geom['camera_inliers'])}/{T-1}")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -544,26 +611,35 @@ def main() -> None:
         s2_meta = dict(s1_meta)
         s2_meta["camera_method"] = "static_pnp_v2"
         s2_meta["camera_quality"] = camera_quality
-        s2_meta["object_candidates"] = [
-            dict(frame=int(t), xy=p.pos_points_xy.tolist(), score=score,
-                 negative=p.neg_points_xy.tolist(), box=p.box_xyxy.tolist() if p.box_xyxy is not None else None)
-            for (t,p), score in zip(proposals, scores)]
-        s2_meta["selected_candidate"] = selected
+        if scenes:
+            geom_arrays.update(extra)
+            s2_meta["multi_object"] = report
+        else:
+            s2_meta["object_candidates"] = [
+                dict(frame=int(t), xy=p.pos_points_xy.tolist(), score=score,
+                     negative=p.neg_points_xy.tolist(), box=p.box_xyxy.tolist() if p.box_xyxy is not None else None)
+                for (t,p), score in zip(proposals, scores)]
+            s2_meta["selected_candidate"] = selected
         s2_meta["fps"] = eff_fps
         s2_meta["clean_asset_frame_idx"] = int(first_valid_obj_t)
         s2_meta["contact_frame_idx"] = int(instance_contact_t)
         s2_meta["frame0_obj_point_count"] = int(obj_pts_world_0.shape[0])
-        s2_meta["frame0_prompt_pos_xy"] = prompt.pos_points_xy.round(1).tolist()
-        s2_meta["frame0_prompt_neg_xy"] = prompt.neg_points_xy.round(1).tolist()
-        s2_meta["frame0_prompt_peak"] = round(float(prompt.score_map_0.max()), 4)
+        if not scenes:
+            s2_meta["frame0_prompt_pos_xy"] = prompt.pos_points_xy.round(1).tolist()
+            s2_meta["frame0_prompt_neg_xy"] = prompt.neg_points_xy.round(1).tolist()
+            s2_meta["frame0_prompt_peak"] = round(float(prompt.score_map_0.max()), 4)
         save_stage_npz(out_npz, arrays=geom_arrays, meta=s2_meta)
-        tqdm.write(
-            f"[Stage 2] {vid.name}: pos={s2_meta['frame0_prompt_pos_xy']} "
-            f"neg={len(s2_meta['frame0_prompt_neg_xy'])} peak={s2_meta['frame0_prompt_peak']:.3f} -> "
-            f"{s2_meta['frame0_obj_point_count']} clean frame-0 3D pts."
-        )
+        tqdm.write(f"[Stage 2] {vid.name}: {s2_meta['frame0_obj_point_count']} frame-0 points")
 
-    run_batch(videos, process, 2, args, out_root)
+    def can_resume(vid, path):
+        with np.load(path, allow_pickle=False) as f:
+            old = json.loads(str(f["__meta_json__"])).get("multi_object")
+        if not scenes:
+            return old is None
+        return (old is not None and old["semantic_result_id"] == scenes.index.get(vid.name, {}).get("result_id")
+                and all((audit/(vid.stem+ext)).is_file() for ext in (".json", ".jpg", ".npz")))
+
+    run_batch(videos, process, 2, args, out_root, can_resume=can_resume)
 
 
 if __name__ == "__main__":

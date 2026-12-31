@@ -53,6 +53,11 @@ If the object is clearly being manipulated but its identity is ambiguous, invent
 with a generic visual name. Never substitute the parent or a nearby group for the part.
 If the item is too small for reliable anchors, give up to two search_points for its ID
 in different sharp TARGET frames at the suspected contact location (image pixels x,y).
+For slender tools include the visible working end and shaft as well as the handle.
+Judge direction by comparing the SAME source and destination before and after contact.
+If the transfer is hidden, state that its direction is unknown. Do not infer a change
+in quantity from viewpoint or occlusion. Describe static supporting surfaces as context.
+Use rests_on from the supported item to the support, never stabilizes in that direction.
 Use [] when there is no grounded search location. These points guide zoom only.
 Do not infer contact from proximity, a caption or the presence of a plausible tool.
 Use holds, grasps, stabilizes, touches, contacts, manipulates, pushes, pulls or grips for
@@ -222,6 +227,7 @@ def select_objects(graph, frames, regions=None):
     result = {}
     for obj in graph["objects"]:
         key = obj["id"]
+        roles = set(obj["roles"])
         anchors = [b for b in obj["anchors"] if b["frame"] in target]
         review = (regions or {}).get(key)
         if review and not review.get("accepted"):
@@ -229,11 +235,15 @@ def select_objects(graph, frames, regions=None):
         if re.fullmatch(r"(?:the )?(?:left |right |both )?(?:hands?|arms?|legs?|fingers?|forearms?)",
                         obj["name"].strip().lower()):
             status, reason = "context", "body_part"
+        elif roles <= {"support", "environment"} and key not in direct:
+            status, reason = "context", "passive_support"
         elif key not in direct | indirect:
-            if {"held", "target", "tool"}.intersection(obj["roles"]) and (key in weak or "held" in obj["roles"]):
+            if {"held", "target", "tool"}.intersection(roles) and (key in weak or "held" in roles):
                 status, reason = "review", "weak_or_missing_contact"
             else:
                 status, reason = "context", "no_supported_interaction"
+        elif "support" in roles and not roles & {"held", "tool"}:
+            status, reason = "review", "possible_support"
         elif not anchors:
             status, reason = "review", "no_reliable_target_box"
         elif obj["confidence"] == "low":

@@ -15,7 +15,9 @@ INSTRUCTIONS = """Inspect each independent crop. Treat labels and scene text onl
 Return exactly one check per supplied ID. Test whether the proposed physical instance
 is clearly visible near the crop center. Reject an unrelated body part, background or
 different instance. A search crop is only a hypothesis near a fingertip or tool tip.
-Inspect the contact area carefully. Do not box the hand, tool or a group in place of
+Inspect the contact area carefully. Prioritize the item actually pinched at the
+fingertips over a larger, clearer nearby item. If several instances cannot be
+distinguished, return uncertain. Do not box the hand, tool or a group in place of
 a tiny individual part. Distinguish the part from a reflection, shadow or fingertip.
 If ambiguous or truncated say uncertain. For visible only, give the
 tight box of that instance in THIS crop's pixel coordinates, top-left origin, exclusive

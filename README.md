@@ -8,9 +8,21 @@ Minimal-agent, high-throughput **Real2Sim** pipeline tailored for **egocentric R
 2. Run [NB0b](notebooks/nb0b_semantics.ipynb) on CPU with Internet and Kaggle Secret `ANTHROPIC_API_KEY`. The notebook pulls this repository. Use only data cleared for processing by Anthropic. Each request sends sampled JPEGs and, by default, a caption. Set `LIMIT = 1` for a cost check. Keep outputs private.
 3. Inspect `semantic_diagnostics.zip`. The current run's index is `semantic_report.json`. Use only entries marked OK or REVIEW with matching fingerprints. OK indicates structural checks passed. Verify predictions visually. REVIEW includes uncertain or missing evidence. Reruns reuse valid results within the same output directory.
 
-Each scene JSON contains stable object IDs within a clip, roles, physical types, support evidence and phase relations. Phase bounds are inclusive sampled frame indices in NB0 video space. NB0 CSV target stops are exclusive. Anchors use JPEG pixels with exclusive bottom-right bounds. Match via `frames[].frame`, scale using the image dimensions and map to the downstream sampled frame before segmentation. Anchors are sparse hypotheses. NB1–NB4 still run the single-object baseline independently.
+Each scene JSON contains stable object IDs within a clip, roles, physical types, support evidence and phase relations. Phase bounds are inclusive sampled frame indices in NB0 video space. NB0 CSV target stops are exclusive. Anchors use JPEG pixels with exclusive bottom-right bounds. Match via `frames[].frame`, scale using the image dimensions and map to the downstream sampled frame before segmentation. Anchors are sparse hypotheses.
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
+
+## P6.2 · Multi-object masks
+
+Run [NB1](notebooks/nb1_stage1_egohos.ipynb) on the exact NB0 videos. Attach NB0, NB1 and the matching NB0b output (6.1.2 or newer) to [NB2](notebooks/nb2_stage2_sam2_moge.ipynb). Use two T4s. NB2 reads a folder containing `semantic_report.json` or a diagnostics ZIP directly. No API credentials are used. Set BASELINE=True and use a new OUT_DIR for the original pipeline. Use a fresh output folder after changing inputs or code.
+
+NB2 re-evaluates object roles and maps anchors to sampled target frames. It runs independent forward and backward SAM2 tracks from up to two seeds per object. Ranking considers mask overlap with its seed box, hand contamination, target coverage, proximity to the expected hands and relative image motion. Still holds are valid. Review tracks require agreement across two seeds. All thresholds are provisional. Inspect `stage2_diagnostics.zip` before relying on the results.
+
+- In `stage2/audit/<stem>.npz`, unpack `instance_masks_packed` with `np.unpackbits(packed, axis=-1, count=meta["width"])` for [object, time, height, width]. ID order follows `meta["instance_ids"]`. This includes uncertain and duplicate hypotheses. Filter with `meta["supported"]`. The two columns of `instance_hand_near` are left and right image proximity. `orig_frame_indices` maps back to NB0. `target_mask` excludes padding from scoring.
+- SUPPORTED is a 2D heuristic. It does not establish object identity, depth, grasp stability or a successful manipulation. A thin contour with a question mark marks a track needing inspection. NO_BOX has no usable target seed. CONTEXT skips propagation.
+- MASKS_ONLY and NO_SUPPORTED_TRACK retain audit files. Only a supported direct track classified as rigid, mixed or unknown can be the legacy primary. Top-level `stage2/<stem>.npz` keeps the extra instances alongside the primary's original keys. The existing geometry path still assumes a tabletop and NB4 reconstructs one object. Audit outputs are written before MoGe so geometry failures can be examined independently.
+
+Run `python tests/test_multi_object.py` with `src` on PYTHONPATH. Integration tests use a real MP4 and simulated SAM2 and MoGe outputs.
 
 ## Pipeline Architecture (V1 — Optimized for `VS Code -> GitHub -> Kaggle 2x Tesla T4`)
 
