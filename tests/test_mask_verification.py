@@ -2,8 +2,9 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import cv2
@@ -59,6 +60,39 @@ class Verification(unittest.TestCase):
         target = np.array([False] + [True]*8 + [False])
         self.assertEqual(mv.sample(packed, target, 2), [4, 8])
 
+    def test_redundancy_needs_sustained_overlap_and_supported_reference(self):
+        packed = np.full((2, 6, 1, 1), 255, dtype=np.uint8)
+        packed[0, :2] = 0
+        target = np.arange(6) >= 2
+        candidates = {"M1": "review", "M3": "supported"}
+        def check(supported):
+            return mv.redundant_reviews(packed, target, candidates, supported)
+        self.assertEqual(check(["supported"])["M1"]["representative"], "M3")
+        self.assertFalse(check(["review", "supported"]))
+        self.assertFalse(check([]))
+        packed[0, 3:] = 0
+        self.assertFalse(check(["supported"]))
+
+    def test_non_text_response(self):
+        client = Mock()
+        client.messages.create.return_value = Mock(
+            stop_reason="end_turn", content=[SimpleNamespace(type="other")])
+        with self.assertRaisesRegex(ValueError, "no text block"):
+            mv.request(client, "fake", {}, {})
+
+    def test_leader_avoids_foreground(self):
+        frame = np.zeros((100, 120, 3), np.uint8)
+        masks = np.zeros((2, 100, 120), np.uint8)
+        masks[0, 40:60, 20:100] = 1
+        masks[1, 10:90, 20:100] = 1
+        with patch.object(cv2, "circle") as dot:
+            mv.render(frame, masks, ["M1", "M2"], 12)
+        for call in dot.call_args_list:
+            _, (x, y), _, color, _ = call.args
+            if color != (15, 15, 255):
+                self.assertFalse(masks[0, y-36, x-120])
+                self.assertTrue(masks[1, y-36, x-120])
+
     def test_zip_cache_and_mapping(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -78,7 +112,10 @@ class Verification(unittest.TestCase):
                 z.write(audit/"example.npz", "audit/example.npz")
             client = Mock()
             client.messages.create.return_value = Mock(
-                stop_reason="end_turn", content=[Mock(text=json.dumps(dict(results=[answer()])))],
+                stop_reason="end_turn", content=[
+                    SimpleNamespace(type="other"),
+                    SimpleNamespace(type="text", text='{"results":'),
+                    SimpleNamespace(type="text", text=json.dumps([answer()])+"}")],
                 usage=Mock(input_tokens=10, output_tokens=20))
             for source in [root/"input.zip", audit]:
                 row = mv.run(source, root, root/"out", client, "fake")["clips"][0]
@@ -90,6 +127,11 @@ class Verification(unittest.TestCase):
                 self.assertEqual(set(z.namelist()), {"verification_report.json", "example.json"})
             with ZipFile(root/"mask_verification.zip") as z:
                 self.assertIn("example_2.jpg", z.namelist())
+            client.messages.create.return_value = SimpleNamespace()
+            error = mv.run(audit, root, root/"out", client, "fake", refresh=True)["clips"][0]
+            self.assertEqual(error["error"], "AttributeError")
+            self.assertIn(":request", error["location"])
+            self.assertIn("stop_reason", error["detail"])
 
 
 if __name__ == "__main__":

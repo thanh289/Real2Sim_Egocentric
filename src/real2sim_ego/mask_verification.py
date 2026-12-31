@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import traceback
 from zipfile import ZipFile, ZIP_DEFLATED
 
 import cv2
@@ -74,19 +75,57 @@ def sample(packed, target, budget):
     return sorted(selected)
 
 
+def redundant_reviews(packed, target, candidates, supported):
+    """Avoid painting a near-identical REVIEW over a supported track.
+
+    Compare the full target interval, including any time only one mask exists.
+    Neither short crossings nor a shared seed frame should collapse two objects.
+    """
+    bits = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(1, dtype=np.uint8)
+    labels = list(candidates)
+    keep = [i for i, key in enumerate(candidates.values()) if key in supported]
+    duplicates = {}
+    for i, label in enumerate(labels):
+        if i in keep:
+            continue
+        matches = []
+        for j in keep:
+            a, b = packed[i], packed[j]
+            union = bits[a | b].sum(axis=(1, 2))
+            valid = target & (union > 0)
+            if valid.sum() < 3:
+                continue
+            intersection = bits[a & b].sum(axis=(1, 2))
+            iou = intersection[valid] / union[valid]
+            if np.mean(iou >= .80) >= .90:
+                matches.append(dict(representative=labels[j], mean_iou=round(float(iou.mean()), 4)))
+        if len(matches) == 1:
+            duplicates[label] = matches[0]
+    return duplicates
+
+
 def render(frame, masks, labels, index):
     overlay = frame.copy()
+    labels = list(labels)
     tags = []
-    for i, (label, mask) in enumerate(zip(labels, masks)):
+    # Smaller objects such as a tool in front of a workpiece remain visible.
+    order = sorted(range(len(masks)), key=lambda i: -int(masks[i].sum()))
+    for position, i in enumerate(order):
+        label, mask = labels[i], masks[i]
         if not mask.any():
             continue
-        hsv = np.uint8([[[(i*67) % 180, 240, 255]]])
+        hsv = np.uint8([[[((int(label[1:])-1)*67) % 180, 240, 255]]])
         color = tuple(map(int, cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0]))
         inside = mask.astype(bool)
         overlay[inside] = .65 * overlay[inside] + .35 * np.array(color)
         contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
         cv2.drawContours(overlay, contours, -1, color, 2)
-        _, _, _, (x, y) = cv2.minMaxLoc(cv2.distanceTransform(mask, cv2.DIST_L2, 3))
+        # Anchor the leader on pixels that will still have this color after painting.
+        visible = mask.copy()
+        for j in order[position+1:]:
+            visible[masks[j] != 0] = 0
+        anchor = visible if visible.any() else mask
+        _, _, _, (x, y) = cv2.minMaxLoc(cv2.distanceTransform(anchor, cv2.DIST_L2, 3))
         tags.append((label, color, x, y))
     # Place labels outside masks, with leaders anchored inside each region.
     w = frame.shape[1]
@@ -103,10 +142,15 @@ def render(frame, masks, labels, index):
 def views(video, meta, arrays, candidates, budget):
     ids = meta["instance_ids"]
     packed = arrays["instance_masks_packed"][[ids.index(k) for k in candidates.values()]]
-    times = sample(packed, arrays["target_mask"].astype(bool), budget)
+    target = arrays["target_mask"].astype(bool)
+    duplicates = redundant_reviews(packed, target, candidates, meta["supported"])
+    labels = [label for label in candidates if label not in duplicates]
+    if duplicates:
+        packed = packed[[label not in duplicates for label in candidates]]
+    times = sample(packed, target, budget)
     w, h = meta["width"], meta["height"]
     cap = cv2.VideoCapture(str(video))
-    images, shown = {}, {label: [] for label in candidates}
+    images, shown = {}, {label: [] for label in labels}
     cursor = 0
     try:
         for t in times:
@@ -121,13 +165,13 @@ def views(video, meta, arrays, candidates, budget):
             cursor += 1
             frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
             masks = np.unpackbits(packed[:, t], axis=-1, count=w)
-            for label, mask in zip(candidates, masks):
+            for label, mask in zip(labels, masks):
                 if mask.any():
                     shown[label].append(index)
-            images[index] = render(frame, masks, candidates, index)
+            images[index] = render(frame, masks, labels, index)
     finally:
         cap.release()
-    return images, {k: v for k, v in shown.items() if v}
+    return images, {k: v for k, v in shown.items() if v}, duplicates
 
 
 def decide(raw, meta, candidates, inventory, shown):
@@ -168,7 +212,11 @@ def request(client, model, context, images):
         output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
     if response.stop_reason != "end_turn":
         raise ValueError("incomplete verification")
-    return json.loads(response.content[0].text), dict(
+    # Like NB0b, allow non-text blocks before or between JSON text blocks.
+    payload = "".join(b.text for b in response.content if b.type == "text")
+    if not payload.strip():
+        raise ValueError("no text block in verification response")
+    return json.loads(payload), dict(
         input_tokens=response.usage.input_tokens, output_tokens=response.usage.output_tokens)
 
 
@@ -184,9 +232,11 @@ def verify_one(stem, data, videos, out, client, model, budget, verify_all, refre
                       inventory=inventory, model=model, version="6.2.2")
         if not candidates or not (flagged or verify_all):
             return dict(report, status="NO_MASK" if not candidates else "SKIPPED")
-        images, shown = views(videos / meta["video"], meta, arrays, candidates, budget)
+        images, shown, duplicates = views(videos / meta["video"], meta, arrays, candidates, budget)
     context = dict(action_hint=meta["action"], inventory=inventory, visible_frames=shown)
-    report.update(context, unseen=sorted(set(candidates)-set(shown)))
+    report.update(context, unseen=sorted(set(candidates)-set(shown)-set(duplicates)))
+    if duplicates:
+        report["redundant_reviews"] = duplicates
     if not shown:
         return dict(report, status="NO_VISIBLE_MASK")
     signature = hashlib.sha256(json.dumps([SYSTEM, SCHEMA, report], sort_keys=True).encode())
@@ -225,7 +275,12 @@ def run(source, videos, out, client, model, budget=5, verify_all=False, refresh=
             row = verify_one(stem, data, Path(videos), out, client, model, budget, verify_all, refresh)
         except Exception as exc:
             # Do not export API exception bodies (can contain image data).
-            row = dict(video=stem+".mp4", status="ERROR", error=type(exc).__name__)
+            frames = traceback.extract_tb(exc.__traceback__)
+            location = " > ".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in frames[-5:])
+            row = dict(video=stem+".mp4", status="ERROR", error=type(exc).__name__,
+                       location=location)
+            if isinstance(exc, AttributeError) and getattr(exc, "name", None):
+                row["detail"] = f"{type(exc.obj).__name__} has no attribute {exc.name}"
             if type(exc) is ValueError:
                 row["detail"] = str(exc)[:150]
         if row["status"] not in ("SKIPPED", "NO_MASK"):
