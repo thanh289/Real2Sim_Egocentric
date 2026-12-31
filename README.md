@@ -12,6 +12,12 @@ Each scene JSON contains stable object IDs within a clip, roles, physical types,
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
 
+## P6.2.2 · Optional mask verification
+
+Run [NB2b](notebooks/nb2b_verify_masks.ipynb) on CPU with the matching NB0 `target_clips` and NB2 `stage2/audit/*.npz` or diagnostics ZIP. Set `DRY_RUN=True` for local previews. Live runs use Kaggle Secret `ANTHROPIC_API_KEY` and send paired RGB and numbered overlays to Anthropic once per selected clip. The default skips clips without anonymous regions, missing boxes or review candidates.
+
+In `verification_report.json`, `verified` maps inventory IDs to zero-based NB2 mask indices and original IDs. Only high-confidence, unique matches on SUPPORTED tracks qualify. Inspect `results` for partial masks, rejections and uncertainty. Skipped clips have no verification decision. This sidecar leaves NB2 data and downstream reconstruction unchanged.
+
 ## P6.2.1 · Multi-object masks and hand identity
 
 Rerun NB1 and NB2 in fresh output directories. Existing NB0 and NB0b results can be reused. NB1 retains the sampled masks and up to three seed pairs. Seed ranking considers fragmentation, neighboring detections and target boundaries. It does not assume a hand's location in the image. Old NB1 files support only a single attempt.
