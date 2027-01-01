@@ -12,6 +12,18 @@ Each scene JSON contains stable object IDs within a clip, roles, physical types,
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
 
+## P6.2.3 · Multi-object inventory after NB2
+
+Use [NB2b](notebooks/nb2b_verify_masks.ipynb) on CPU. The default `MODE="fuse_only"` takes the original NB2 `audit/*.npz` or diagnostics ZIP and an existing `verification_report.json`, its directory, or either verification ZIP. No RGB clips, API calls or secrets are needed for replay. With `MODE="verify_and_fuse"`, the same notebook runs the verification described below first. A dry run only renders previews. Use a fresh Kaggle session after updating source.
+
+The batch follows the verification report, including its clip limit. Each row must match the original NB2 audit SHA-256, video, semantic result and mask IDs. Missing or stale audits and failed verification calls yield ERROR. NO_KEEP is a valid empty inventory. Inspect `inventory_report.json` for per-track evidence, the source ID and the decision. Review the following provisional rules before scaling up.
+
+- KEEP requires a named object, sustained interaction and temporal or motion evidence. A supported known object may survive a medium-confidence match. Assigning a new identity to an anonymous track requires a high-confidence match. Clean SKIPPED clips can retain NB2 tracks as `nb2_clean_unverified`.
+- CONTEXT separates supports and incidental objects. REVIEW retains unresolved contradictions in the report. REJECT and DUPLICATE exclude false positives and redundant masks. REPAIR flags partial masks and suspected contact gaps for later work. No pixels are changed.
+- Roles are semantic hypotheses. Left/right counts describe 2D proximity during expected frames. They cannot establish a grasp. Indirect tracks depend on a retained direct partner. Multiple kept objects can coexist, including stationary ones.
+
+`object_inventory.zip` includes the report and `inventory/<stem>.npz` per successful or empty clip. After extraction, use `load_stage_npz` and `multi_object.unpack(arrays, meta, object_id, meta["width"])`. The first dimension follows `meta["instance_ids"]` in semantic ID order of the selected tracks. Use `objects[].mask_index` inside this archive and `tracks[].source_index` for the original audit. Frame indices, TARGET flags and hand proximity remain aligned with NB2. NB3 and the rigid 3D pipeline still use the original NB2 geometry and primary. The inventory is a separate multi-object 2D output.
+
 ## P6.2.2 · Optional mask verification
 
 Run [NB2b](notebooks/nb2b_verify_masks.ipynb) on CPU with the matching NB0 `target_clips` and NB2 `stage2/audit/*.npz` or diagnostics ZIP. Set `DRY_RUN=True` for local previews. Live runs use Kaggle Secret `ANTHROPIC_API_KEY` and send paired RGB and numbered overlays to Anthropic once per selected clip. The default skips clips without anonymous regions, missing boxes or review candidates.

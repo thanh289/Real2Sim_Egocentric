@@ -1,0 +1,250 @@
+"""P6.2.3. Fuse verified identities with NB2 tracks without changing the 3D proxy."""
+from __future__ import annotations
+
+from collections import Counter
+import hashlib
+import io
+import json
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+import numpy as np
+
+from .mask_verification import audits, plan
+from .semantics import save
+
+
+def read_report(source):
+    path = Path(source)
+    if path.is_dir():
+        path /= "verification_report.json"
+    if path.suffix.lower() == ".zip":
+        with ZipFile(path) as z:
+            names = [n for n in z.namelist() if Path(n).name == "verification_report.json"]
+            if len(names) != 1:
+                raise ValueError("Expected one verification_report.json in ZIP")
+            return json.loads(z.read(names[0]))
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def _verified(meta, row):
+    """Bind each verdict to its original mask, including nonconsecutive M labels."""
+    candidates, inventory, flagged = plan(meta)
+    if (row["video"] != meta["video"] or row["semantic_result_id"] != meta["semantic_result_id"]
+            or row["inventory"] != inventory or row["candidates"] != candidates):
+        raise ValueError("NB2 and verification metadata disagree")
+    if row["status"] == "SKIPPED" and not flagged:
+        return {}, {}, inventory
+    if row["status"] == "NO_MASK" and not candidates:
+        return {}, {}, inventory
+    if row["status"] not in ("OK", "NO_VISIBLE_MASK"):
+        raise ValueError("Unusable verification status " + row["status"])
+    answers, duplicates = {}, {}
+    for label, alias in row.get("redundant_reviews", {}).items():
+        key, other = candidates[label], candidates[alias["representative"]]
+        if key in meta["supported"] or other not in meta["supported"]:
+            raise ValueError("Invalid duplicate reference")
+        duplicates[key] = other
+    seen = row.get("visible_frames", {})
+    for answer in row.get("results", []):
+        label = answer["mask_id"]
+        key = candidates[label]
+        obj = answer["object_id"]
+        if (key != answer["source_id"] or key in answers or key in duplicates
+                or answer["evidence_frame"] not in seen[label]
+                or answer["confidence"] not in ("high", "medium", "low")
+                or answer["verdict"] not in ("match", "partial", "wrong", "uncertain")
+                or (obj not in inventory if answer["verdict"] in ("match", "partial") else obj != "")):
+            raise ValueError("Invalid mask verification mapping")
+        answers[key] = answer
+    if len(seen) != len(answers):
+        raise ValueError("Incomplete verification results")
+    return answers, duplicates, inventory
+
+
+def _evidence(track, obj, near, indices, target):
+    """Re-evaluate proximity using the *destination* object's time and hand."""
+    prompt = next(p for p in track["prompts"] if p["t"] == track["seed"])
+    stats = {k: prompt[k] for k in ("visible_frames", "temporal_iou", "matched_pairs",
+                                    "motion_agreement", "area_jumps", "hand_overlap", "seed_iou")}
+    expected = np.zeros_like(near, dtype=bool)
+    step = int(np.median(np.diff(indices))) if len(indices) > 1 else 1
+    for start, end, hand in obj["expected"]:
+        active = (indices >= start-step) & (indices <= end+step)
+        for j, side in enumerate(("left_hand", "right_hand")):
+            if hand in (side, "unknown_hand"):
+                expected[active, j] = True
+    hits = near.astype(bool) & target[:, None]
+    matched = hits & expected if obj["expected"] else hits
+    relation = ("linked" if track.get("linked_to") else
+                "hand_near" if matched.any(axis=1).sum() >= 2 else "unconfirmed")
+    return dict(**stats, seed_agreement=track.get("seed_agreement"), interaction=relation,
+                near_frames=dict(zip(("left", "right"), hits.sum(0).tolist())),
+                consistent_frames=dict(zip(("left", "right"), matched.sum(0).tolist())),
+                expected=obj["expected"], matched_frames=int(matched.any(axis=1).sum()),
+                linked_to=track.get("linked_to"), linked_frames=track.get("linked_frames", 0))
+
+
+def _classify(track, obj, answer, ev, skipped):
+    # Independent gates: identity, completeness, interaction and track quality.
+    verdict = answer["verdict"] if answer else None
+    confidence = answer["confidence"] if answer else None
+    if verdict == "wrong":
+        return ("REJECT" if confidence == "high" else "REVIEW"), "identity_disputed"
+    if obj is None:
+        return "REVIEW", "unknown_identity"
+    if not skipped and (not answer or verdict == "uncertain" or confidence == "low"):
+        return "REVIEW", "insufficient_verification"
+    roles = set(obj["roles"])
+    if ("support" in roles and not roles & {"held", "tool"}) or not roles & {"target", "tool", "held"}:
+        return "CONTEXT", "support_or_incidental"
+    if verdict == "partial" or (answer and answer.get("missing_parts", "").strip()):
+        return "REPAIR", "incomplete_mask"
+    if track["id"] != obj["id"] and confidence != "high":
+        return "REVIEW", "weak_reassignment"
+    if track["id"] != obj["id"] and track["reason"] not in ("motion", "egohos"):
+        return "REVIEW", "conflicting_identities"
+    issues = set(track["issues"])
+    if issues & {"mostly_hand", "short_track", "poor_seed_fit", "area_jumps"}:
+        return "REVIEW", "unreliable_track"
+    if ev["matched_frames"] < 2 and not (ev["linked_to"] and ev["linked_frames"] >= 2):
+        if ev["expected"] and max(ev["near_frames"].values()) < 2 and verdict == "match":
+            return "REPAIR", "check_contact_gap"
+        return "REVIEW", "insufficient_interaction"
+    # Motion is corroboration, never a requirement for a stationary hold.
+    stable = ev["temporal_iou"] >= .25 or (ev["seed_agreement"] or 0) >= .5
+    follows = ev["matched_pairs"] >= 2 and ev["motion_agreement"] >= .55
+    if not (stable or follows):
+        return "REVIEW", "unstable_track"
+    if track["status"] == "REVIEW":
+        # Only a weak seed may be rescued. Preserve all other NB2 objections.
+        if (confidence != "high" or issues != {"weak_review_evidence"}
+                or not (stable and follows) or ev["matched_frames"] < 4 or ev["hand_overlap"] > .3):
+            return "REVIEW", "weak_nb2_evidence"
+        return "KEEP", "corroborated_review"
+    if skipped:
+        return "KEEP", "nb2_clean_unverified"
+    return "KEEP", "reidentified" if track["id"] != obj["id"] else "corroborated"
+
+
+def _filter_overlap(tracks, masks, target):
+    """Recheck rescued proposals that bypassed NB2's SUPPORTED-only deduplication."""
+    accepted = []
+    bits = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(1, dtype=np.uint8)
+    for t in sorted(tracks, key=lambda item: item["nb2_status"] != "SUPPORTED"):
+        if t["decision"] != "KEEP":
+            continue
+        a = masks[t["source_index"]]
+        for prior in accepted:
+            b = masks[prior["source_index"]]
+            intersection = int(bits[a & b].sum(axis=(1, 2))[target].sum())
+            union = int(bits[a | b].sum(axis=(1, 2))[target].sum())
+            if intersection > .7 * union:
+                t.update(decision="DUPLICATE", reason="overlapping_track",
+                         duplicate_of=prior["source_id"])
+                break
+        else:
+            accepted.append(t)
+
+
+def fuse(meta, arrays, row):
+    answers, duplicates, inventory = _verified(meta, row)
+    plans = {p["id"]: p for p in meta["objects"]}
+    indices, target = arrays["orig_frame_indices"], arrays["target_mask"].astype(bool)
+    ids = meta["instance_ids"]
+    masks, near = arrays["instance_masks_packed"], arrays["instance_hand_near"]
+    if (len(set(ids)) != len(ids) or target.shape != indices.shape or not target.any()
+            or near.shape != (len(ids), len(indices), 2)
+            or masks.shape != (len(ids), len(indices), meta["height"], (meta["width"]+7)//8)):
+        raise ValueError("Invalid audit dimensions")
+    tracks = []
+    for i, key in enumerate(ids):
+        track = plans[key]
+        duplicate = duplicates.get(key, track.get("duplicate_of"))
+        result = dict(source_id=key, source_index=i, nb2_status=track["status"],
+                      issues=track["issues"], object_id=None)
+        tracks.append(result)
+        if duplicate:
+            result.update(decision="DUPLICATE", reason="overlapping_track", duplicate_of=duplicate)
+            continue
+        answer = answers.get(key)
+        obj_id = (answer or {}).get("object_id") or (key if key in inventory else None)
+        obj = plans.get(obj_id)
+        ev = _evidence(track, obj or track, near[i], indices, target)
+        decision, reason = _classify(track, obj, answer, ev, row["status"] == "SKIPPED")
+        result.update(object_id=obj_id, verification=answer, evidence=ev,
+                      decision=decision, reason=reason)
+
+    # Do not assign the same semantic instance to two different 3D inputs.
+    claims = Counter(t["object_id"] for t in tracks if t["decision"] == "KEEP")
+    for t in tracks:
+        if t["decision"] == "KEEP" and claims[t["object_id"]] > 1:
+            t.update(decision="REVIEW", reason="ambiguous_instance")
+    _filter_overlap(tracks, masks, target)
+    direct = {t["source_id"] for t in tracks
+              if t["decision"] == "KEEP" and not t["evidence"]["linked_to"]}
+    for t in tracks:
+        if t["decision"] == "KEEP" and t["evidence"]["linked_to"] not in direct | {None}:
+            t.update(decision="REVIEW", reason="missing_interaction_partner")
+
+    kept = [t for t in tracks if t["decision"] == "KEEP"]
+    selected = [t["source_index"] for t in kept]
+    objects = [dict(id=t["object_id"], **inventory[t["object_id"]], source_id=t["source_id"],
+                    mask_index=i, reason=t["reason"], interaction=t["evidence"]["interaction"],
+                    consistent_frames=t["evidence"]["consistent_frames"]) for i, t in enumerate(kept)]
+    final_ids = [o["id"] for o in objects]
+    missing = [k for k in inventory if k not in final_ids and plans[k]["status"] == "NO_BOX"]
+    report = dict(version="6.2.3", video=meta["video"], audit_sha256=row["audit_sha256"],
+                  semantic_result_id=meta["semantic_result_id"], verification_status=row["status"],
+                  model=row.get("model"), width=meta["width"], height=meta["height"], fps=meta["fps"],
+                  nb2_primary=meta["primary"], inventory=inventory, tracks=tracks, objects=objects,
+                  instance_ids=final_ids, missing_boxes=missing,
+                  status="OK" if kept else "NO_KEEP")
+    payload = dict(instance_masks_packed=masks[selected], instance_hand_near=near[selected],
+                   orig_frame_indices=indices, target_mask=target)
+    return report, payload
+
+
+def run(source, verification, out):
+    """Process exactly the NB2b batch, so LIMIT never silently expands the dataset."""
+    rows = verification["clips"] if isinstance(verification, dict) else read_report(verification)["clips"]
+    pending = {r["video"]: r for r in rows}
+    if not rows or len(pending) != len(rows):
+        raise ValueError("Empty or duplicate verification batch")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    reports = []
+    seen = set()
+    tmp = out / "object_inventory.partial"
+    with ZipFile(tmp, "w") as archive:
+        for stem, data in audits(source):
+            video = stem + ".mp4"
+            if video in seen:
+                raise ValueError("Duplicate audit: " + video)
+            seen.add(video)
+            row = pending.pop(video, None)
+            if row is None:
+                continue
+            try:
+                if row["status"] in ("ERROR", "DRY_RUN"):
+                    raise ValueError("Verification " + row["status"])
+                if hashlib.sha256(data).hexdigest() != row["audit_sha256"]:
+                    raise ValueError("Wrong NB2 audit for this verification (SHA-256 mismatch)")
+                with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
+                    meta = json.loads(str(arrays["__meta_json__"].item()))
+                    report, payload = fuse(meta, arrays, row)
+            except (KeyError, ValueError, IndexError, TypeError, StopIteration, BadZipFile) as exc:
+                reports.append(dict(video=video, status="ERROR", error=f"{type(exc).__name__}: {exc}"))
+                continue
+            buffer = io.BytesIO()
+            np.savez_compressed(buffer, **payload, __meta_json__=json.dumps(report, ensure_ascii=False))
+            archive.writestr("inventory/"+stem+".npz", buffer.getvalue())
+            reports.append(report)
+        reports.extend(dict(video=k, status="ERROR", error="Missing NB2 audit") for k in pending)
+        summary = dict(version="6.2.3", counts=dict(Counter(r["status"] for r in reports)),
+                       decisions=dict(Counter(t["decision"] for r in reports for t in r.get("tracks", []))),
+                       clips=reports)
+        archive.writestr("inventory_report.json", json.dumps(summary, ensure_ascii=False, indent=2))
+    tmp.replace(out / "object_inventory.zip")
+    save(out / "inventory_report.json", summary)
+    return summary
