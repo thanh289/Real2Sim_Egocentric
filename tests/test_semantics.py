@@ -40,6 +40,17 @@ def reply(data):
 
 
 class TestSemantics(unittest.TestCase):
+    def test_transfer_without_hand_contact(self):
+        g = scene()
+        g["objects"][1]["roles"] = ["destination", "container"]
+        for phase in g["phases"]:
+            phase["relations"] = []
+        frames = [dict(frame=i, target=True, width=100, height=100) for i in (2,7)]
+        graph, _ = validate(g, frames)
+        decision = select_objects(graph, frames)["o2"]
+        self.assertEqual(decision["reason"], "transfer_endpoint")
+        self.assertEqual(decision["status"], "review")
+
     def test_sampling(self):
         for n, a, b in [(1, 0, 1), (500, 0, 500), (100, 0, 1), (100, 99, 100), (99, 43, 53)]:
             for budget in range(3, 21):

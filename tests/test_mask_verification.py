@@ -14,7 +14,7 @@ from real2sim_ego import mask_verification as mv
 
 
 def answer(label="M1", obj="o7", **override):
-    row = dict(mask_id=label, object_id=obj, verdict="match", confidence="high",
+    row = dict(mask_id=label, object_id=obj, verdict="match", confidence="high", transfer_role="none",
                evidence_frame=2, evidence="Held by the left hand", missing_parts="")
     return dict(row, **override)
 

@@ -30,7 +30,7 @@ SCHEMA = record(
     search_points=many(record(object_id=TEXT, frame=INT, x=INT, y=INT)),
     objects=many(record(
         id=TEXT, name=TEXT, appearance=TEXT,
-        roles=many(choice("target held tool support container environment other")),
+        roles=many(choice("target held tool support container source destination environment other")),
         physical_type=choice("rigid articulated deformable granular fluid mixed unknown"),
         confidence=CONF,
         anchors=many(record(frame=INT, x1=INT, y1=INT, x2=INT, y2=INT)))),
@@ -70,7 +70,12 @@ Inventory all relevant physical instances, including tools, manipulated parts, r
 and items held still by EITHER hand. Inspect both hands independently in every phase.
 Ignore incidental body/clothing/background unless involved in this action. Never force a
 single target. Use stable IDs o1, o2, ... across occlusion, handovers and simultaneous contacts.
-List one or more roles per object. Give short visual appearance cues for segmentation.
+List one or more roles per object. Add source or destination to the actual receptacle
+or surface from which an item leaves or into which it arrives, even without hand contact.
+Require visible transfer evidence. A nearby container alone is not an endpoint.
+Do not infer a hold just because a hand passes over a stationary receptacle.
+Give source and destination objects tight anchors too. Include graspable extensions
+in the object box, including visible handles. Give short visual appearance cues.
 For held items, tools and targets inspect the fingertips of each hand. Give tight boxes
 in TWO distinct clear TARGET frames when possible. A single reliable box is enough.
 Prefer sharp unobstructed views. Check each box against the same frame before returning it.
@@ -235,6 +240,8 @@ def select_objects(graph, frames, regions=None):
         if re.fullmatch(r"(?:the )?(?:left |right |both )?(?:hands?|arms?|legs?|fingers?|forearms?)",
                         obj["name"].strip().lower()):
             status, reason = "context", "body_part"
+        elif roles & {"source", "destination"}:
+            status, reason = "review", "transfer_endpoint"
         elif roles <= {"support", "environment"} and key not in direct:
             status, reason = "context", "passive_support"
         elif key not in direct | indirect:

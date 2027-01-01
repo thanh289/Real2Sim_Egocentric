@@ -12,14 +12,26 @@ Each scene JSON contains stable object IDs within a clip, roles, physical types,
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
 
-## P6.2.3 · Multi-object inventory after NB2
+## P6.2.4 · Transfer roles and selective SAM2 repair
 
-Use [NB2b](notebooks/nb2b_verify_masks.ipynb) on CPU. The default `MODE="fuse_only"` takes the original NB2 `audit/*.npz` or diagnostics ZIP and an existing `verification_report.json`, its directory, or either verification ZIP. No RGB clips, API calls or secrets are needed for replay. With `MODE="verify_and_fuse"`, the same notebook runs the verification described below first. A dry run only renders previews. Use a fresh Kaggle session after updating source.
+Use [NB2b](notebooks/nb2b_verify_masks.ipynb) with the original NB2 `audit/*.npz` or diagnostics ZIP. Use a fresh Kaggle session after updating source.
+
+- The default `MODE="fuse_only"` replays an existing `verification_report.json`, its directory, or either verification ZIP without an API call. It cannot recover a transfer direction absent from older reports.
+- `MODE="verify_and_fuse"` runs a new verification first. New NB0b and NB2b responses can distinguish transfer sources and destinations from incidental nearby containers. New verification can classify existing mask proposals. Objects that were never tracked need a new upstream run. DRY_RUN only renders previews in this mode.
+- The default `ENABLE_REPAIR=True` requires a GPU, Internet for SAM2, and matching NB0 `target_clips` in **either** mode. Set it to False for CPU-only classification. CPU replay needs no RGB. The original NB2 data is never overwritten.
+
+Stable, visually verified transfer endpoints can be retained without hand contact. An endpoint that is also held can receive an optional retry while retaining its original mask if repair fails. Relative motion labels describe image-space motion and can be affected by egocentric camera movement. They do not prove a physical grasp.
+
+For incomplete masks, gaps to the expected hand or weak fragmented tools, NB2b tries up to MAX_ATTEMPTS (1 or 2) seeds per object. It expands the prompt toward the relevant hand and propagates SAM2 in both directions. A retry must improve sustained proximity or temporal consistency while preserving the original region. Checks reject disconnected growth, leakage, overlap and unstable tracks. Thresholds are provisional. An unrepairable mask remains excluded unless independently retained as an endpoint. The system cannot recover objects with no initial mask.
+
+Inspect `repair_diagnostics.zip` for the report and before/after JPEGs. ACCEPT labels a candidate passing the gates. Check `tracks[].repair.selected_seed` and the final KEEP decision for the exported mask. Inspect `repairs.ERROR` separately from batch clip status.
+
+## Multi-object inventory after NB2
 
 The batch follows the verification report, including its clip limit. Each row must match the original NB2 audit SHA-256, video, semantic result and mask IDs. Missing or stale audits and failed verification calls yield ERROR. NO_KEEP is a valid empty inventory. Inspect `inventory_report.json` for per-track evidence, the source ID and the decision. Review the following provisional rules before scaling up.
 
-- KEEP requires a named object, sustained interaction and temporal or motion evidence. A supported known object may survive a medium-confidence match. Assigning a new identity to an anonymous track requires a high-confidence match. Clean SKIPPED clips can retain NB2 tracks as `nb2_clean_unverified`.
-- CONTEXT separates supports and incidental objects. REVIEW retains unresolved contradictions in the report. REJECT and DUPLICATE exclude false positives and redundant masks. REPAIR flags partial masks and suspected contact gaps for later work. No pixels are changed.
+- KEEP requires a named object, interaction or transfer evidence and temporal or motion evidence. A supported known object may survive a medium-confidence match. Assigning a new identity to an anonymous track requires a high-confidence match. Clean SKIPPED clips can retain NB2 tracks as `nb2_clean_unverified`.
+- CONTEXT separates supports and incidental objects. REVIEW retains unresolved contradictions in the report. REJECT and DUPLICATE exclude false positives and redundant masks. REPAIR marks outstanding problems. Accepted replacements are exported with reason `repaired`.
 - Roles are semantic hypotheses. Left/right counts describe 2D proximity during expected frames. They cannot establish a grasp. Indirect tracks depend on a retained direct partner. Multiple kept objects can coexist, including stationary ones.
 
 `object_inventory.zip` includes the report and `inventory/<stem>.npz` per successful or empty clip. After extraction, use `load_stage_npz` and `multi_object.unpack(arrays, meta, object_id, meta["width"])`. The first dimension follows `meta["instance_ids"]` in semantic ID order of the selected tracks. Use `objects[].mask_index` inside this archive and `tracks[].source_index` for the original audit. Frame indices, TARGET flags and hand proximity remain aligned with NB2. NB3 and the rigid 3D pipeline still use the original NB2 geometry and primary. The inventory is a separate multi-object 2D output.

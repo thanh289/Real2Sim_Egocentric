@@ -30,7 +30,7 @@ def crops(graph, frames, eligible=None):
     for obj in graph["objects"]:
         if eligible is not None and obj["id"] not in eligible:
             continue
-        if not {"held", "target", "tool", "container", "other"}.intersection(obj["roles"]):
+        if not {"held", "target", "tool", "container", "source", "destination", "other"}.intersection(obj["roles"]):
             continue
         candidates = []
         for box in obj["anchors"]:

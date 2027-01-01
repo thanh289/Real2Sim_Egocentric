@@ -174,7 +174,11 @@ def sam_tracks(predictor, directory, device, shape, plans):
                 pad = max(1, round(.05*min(u-x, v-y)))
                 box = np.array([max(0,x-pad), max(0,y-pad), min(shape[2]-1,u+pad),
                                 min(shape[1]-1,v+pad)], np.float32)
-                predictor.add_new_points_or_box(state, frame_idx=anchor, obj_id=1, box=box)
+                extra = {}
+                if "points" in p:
+                    extra = dict(points=np.asarray(p["points"], np.float32),
+                                 labels=np.asarray(p["labels"], np.int32))
+                predictor.add_new_points_or_box(state, frame_idx=anchor, obj_id=1, box=box, **extra)
                 raw = np.zeros(shape, bool)
                 for rev in ([False, True] if anchor else [False]):
                     for t, ids, logits in predictor.propagate_in_video(

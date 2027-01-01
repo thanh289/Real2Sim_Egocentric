@@ -1,4 +1,4 @@
-"""P6.2.3. Fuse verified identities with NB2 tracks without changing the 3D proxy."""
+"""P6.2.4. Fuse verified identities with NB2 tracks without changing the 3D proxy."""
 from __future__ import annotations
 
 from collections import Counter
@@ -12,6 +12,7 @@ import numpy as np
 
 from .mask_verification import audits, plan
 from .semantics import save
+from .mask_repair import expected_hands, motion_pattern
 
 
 def read_report(source):
@@ -52,6 +53,7 @@ def _verified(meta, row):
         obj = answer["object_id"]
         if (key != answer["source_id"] or key in answers or key in duplicates
                 or answer["evidence_frame"] not in seen[label]
+                or answer.get("transfer_role", "none") not in ("none", "source", "destination", "endpoint")
                 or answer["confidence"] not in ("high", "medium", "low")
                 or answer["verdict"] not in ("match", "partial", "wrong", "uncertain")
                 or (obj not in inventory if answer["verdict"] in ("match", "partial") else obj != "")):
@@ -67,13 +69,7 @@ def _evidence(track, obj, near, indices, target):
     prompt = next(p for p in track["prompts"] if p["t"] == track["seed"])
     stats = {k: prompt[k] for k in ("visible_frames", "temporal_iou", "matched_pairs",
                                     "motion_agreement", "area_jumps", "hand_overlap", "seed_iou")}
-    expected = np.zeros_like(near, dtype=bool)
-    step = int(np.median(np.diff(indices))) if len(indices) > 1 else 1
-    for start, end, hand in obj["expected"]:
-        active = (indices >= start-step) & (indices <= end+step)
-        for j, side in enumerate(("left_hand", "right_hand")):
-            if hand in (side, "unknown_hand"):
-                expected[active, j] = True
+    expected = expected_hands(obj["expected"], indices, target)
     hits = near.astype(bool) & target[:, None]
     matched = hits & expected if obj["expected"] else hits
     relation = ("linked" if track.get("linked_to") else
@@ -83,6 +79,19 @@ def _evidence(track, obj, near, indices, target):
                 consistent_frames=dict(zip(("left", "right"), matched.sum(0).tolist())),
                 expected=obj["expected"], matched_frames=int(matched.any(axis=1).sum()),
                 linked_to=track.get("linked_to"), linked_frames=track.get("linked_frames", 0))
+
+
+def _transfer_role(obj, answer):
+    declared = set(obj["roles"]) & {"source", "destination"}
+    seen = (answer or {}).get("transfer_role", "none")
+    if seen != "none" and answer["verdict"] == "match":
+        if declared and seen not in declared:
+            return "endpoint"  # direction is disputed
+        if declared or answer["confidence"] == "high":
+            return seen
+    if declared:
+        return next(iter(declared)) if len(declared) == 1 else "endpoint"
+    return "none"
 
 
 def _classify(track, obj, answer, ev, skipped):
@@ -95,22 +104,38 @@ def _classify(track, obj, answer, ev, skipped):
         return "REVIEW", "unknown_identity"
     if not skipped and (not answer or verdict == "uncertain" or confidence == "low"):
         return "REVIEW", "insufficient_verification"
-    roles = set(obj["roles"])
-    if ("support" in roles and not roles & {"held", "tool"}) or not roles & {"target", "tool", "held"}:
-        return "CONTEXT", "support_or_incidental"
-    if verdict == "partial" or (answer and answer.get("missing_parts", "").strip()):
-        return "REPAIR", "incomplete_mask"
     if track["id"] != obj["id"] and confidence != "high":
         return "REVIEW", "weak_reassignment"
     if track["id"] != obj["id"] and track["reason"] not in ("motion", "egohos"):
         return "REVIEW", "conflicting_identities"
+    roles = set(obj["roles"])
+    endpoint = ev["transfer_role"] != "none"
+    if not endpoint and (("support" in roles and not roles & {"held", "tool"})
+                         or not roles & {"target", "tool", "held"}):
+        return "CONTEXT", "support_or_incidental"
     issues = set(track["issues"])
     if issues & {"mostly_hand", "short_track", "poor_seed_fit", "area_jumps"}:
         return "REVIEW", "unreliable_track"
+    if verdict == "partial" or (answer and answer.get("missing_parts", "").strip()):
+        return "REPAIR", "incomplete_mask"
+    if endpoint and verdict == "match":
+        # Transfer evidence is independent of a hand grasp. Require a real track.
+        confirmed = (answer.get("transfer_role", "none") != "none"
+                     and roles & {"source", "destination"})
+        if (ev["temporal_iou"] >= .4 and not ev["area_jumps"] and ev["hand_overlap"] < .3
+                and ev["seed_iou"] >= .15 and (confidence == "high" or confirmed)):
+            return "KEEP", "transfer_endpoint"
+        if not ev["expected"]:
+            return "REVIEW", "weak_transfer_evidence"
     if ev["matched_frames"] < 2 and not (ev["linked_to"] and ev["linked_frames"] >= 2):
-        if ev["expected"] and max(ev["near_frames"].values()) < 2 and verdict == "match":
+        if ev["expected"] and track["id"] == obj["id"] and verdict == "match":
             return "REPAIR", "check_contact_gap"
         return "REVIEW", "insufficient_interaction"
+    if ("tool" in roles and "weak_review_evidence" in issues and verdict == "match"
+            and ev["temporal_iou"] < .45 and ev["expected"]):
+        return "REPAIR", "fragmented_tool"
+    if ev["interaction"] == "hand_moves_past" and roles == {"held"}:
+        return "REVIEW", "hold_not_corroborated"
     # Motion is corroboration, never a requirement for a stationary hold.
     stable = ev["temporal_iou"] >= .25 or (ev["seed_agreement"] or 0) >= .5
     follows = ev["matched_pairs"] >= 2 and ev["motion_agreement"] >= .55
@@ -147,7 +172,7 @@ def _filter_overlap(tracks, masks, target):
             accepted.append(t)
 
 
-def fuse(meta, arrays, row):
+def fuse(meta, arrays, row, repair=None):
     answers, duplicates, inventory = _verified(meta, row)
     plans = {p["id"]: p for p in meta["objects"]}
     indices, target = arrays["orig_frame_indices"], arrays["target_mask"].astype(bool)
@@ -157,6 +182,10 @@ def fuse(meta, arrays, row):
             or near.shape != (len(ids), len(indices), 2)
             or masks.shape != (len(ids), len(indices), meta["height"], (meta["width"]+7)//8)):
         raise ValueError("Invalid audit dimensions")
+    hands = None
+    if "left_masks_packed" in arrays and "right_masks_packed" in arrays:
+        hands = tuple(np.unpackbits(arrays[k+"_masks_packed"], axis=-1, count=meta["width"]).astype(bool)
+                      for k in ("left", "right"))
     tracks = []
     for i, key in enumerate(ids):
         track = plans[key]
@@ -171,9 +200,24 @@ def fuse(meta, arrays, row):
         obj_id = (answer or {}).get("object_id") or (key if key in inventory else None)
         obj = plans.get(obj_id)
         ev = _evidence(track, obj or track, near[i], indices, target)
+        ev["transfer_role"] = _transfer_role(obj, answer) if obj else "none"
+        if hands is not None:
+            ev["relative_motion"] = motion_pattern(masks[i], hands, near[i], target)
+            observed = {ev["relative_motion"][side] for side, count in ev["consistent_frames"].items()
+                        if count >= 2}
+            if observed == {"hand_moves_past"} and not ev["linked_to"]:
+                ev["interaction"] = "hand_moves_past"
         decision, reason = _classify(track, obj, answer, ev, row["status"] == "SKIPPED")
+        if reason == "transfer_endpoint":
+            ev["interaction"] = "transfer"
+            if ev["expected"] and ev["matched_frames"] < 2 and {"held", "tool"} & set(obj["roles"]):
+                result["optional_repair"] = "check_contact_gap"
         result.update(object_id=obj_id, verification=answer, evidence=ev,
                       decision=decision, reason=reason)
+
+    if repair is not None and any(t["decision"] == "REPAIR" or t.get("optional_repair") for t in tracks):
+        masks, near = masks.copy(), near.copy()
+        repair(meta, tracks, masks, near, hands, indices, target)
 
     # Do not assign the same semantic instance to two different 3D inputs.
     claims = Counter(t["object_id"] for t in tracks if t["decision"] == "KEEP")
@@ -191,10 +235,11 @@ def fuse(meta, arrays, row):
     selected = [t["source_index"] for t in kept]
     objects = [dict(id=t["object_id"], **inventory[t["object_id"]], source_id=t["source_id"],
                     mask_index=i, reason=t["reason"], interaction=t["evidence"]["interaction"],
+                    transfer_role=t["evidence"]["transfer_role"],
                     consistent_frames=t["evidence"]["consistent_frames"]) for i, t in enumerate(kept)]
     final_ids = [o["id"] for o in objects]
     missing = [k for k in inventory if k not in final_ids and plans[k]["status"] == "NO_BOX"]
-    report = dict(version="6.2.3", video=meta["video"], audit_sha256=row["audit_sha256"],
+    report = dict(version="6.2.4", video=meta["video"], audit_sha256=row["audit_sha256"],
                   semantic_result_id=meta["semantic_result_id"], verification_status=row["status"],
                   model=row.get("model"), width=meta["width"], height=meta["height"], fps=meta["fps"],
                   nb2_primary=meta["primary"], inventory=inventory, tracks=tracks, objects=objects,
@@ -205,7 +250,7 @@ def fuse(meta, arrays, row):
     return report, payload
 
 
-def run(source, verification, out):
+def run(source, verification, out, repair=None):
     """Process exactly the NB2b batch, so LIMIT never silently expands the dataset."""
     rows = verification["clips"] if isinstance(verification, dict) else read_report(verification)["clips"]
     pending = {r["video"]: r for r in rows}
@@ -232,7 +277,7 @@ def run(source, verification, out):
                     raise ValueError("Wrong NB2 audit for this verification (SHA-256 mismatch)")
                 with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
                     meta = json.loads(str(arrays["__meta_json__"].item()))
-                    report, payload = fuse(meta, arrays, row)
+                    report, payload = fuse(meta, arrays, row, repair)
             except (KeyError, ValueError, IndexError, TypeError, StopIteration, BadZipFile) as exc:
                 reports.append(dict(video=video, status="ERROR", error=f"{type(exc).__name__}: {exc}"))
                 continue
@@ -241,7 +286,9 @@ def run(source, verification, out):
             archive.writestr("inventory/"+stem+".npz", buffer.getvalue())
             reports.append(report)
         reports.extend(dict(video=k, status="ERROR", error="Missing NB2 audit") for k in pending)
-        summary = dict(version="6.2.3", counts=dict(Counter(r["status"] for r in reports)),
+        summary = dict(version="6.2.4", counts=dict(Counter(r["status"] for r in reports)),
+                       repairs=dict(Counter(t["repair"]["status"] for r in reports
+                                            for t in r.get("tracks", []) if "repair" in t)),
                        decisions=dict(Counter(t["decision"] for r in reports for t in r.get("tracks", []))),
                        clips=reports)
         archive.writestr("inventory_report.json", json.dumps(summary, ensure_ascii=False, indent=2))
