@@ -21,6 +21,8 @@ class NoValidHand(Exception):
 def complete(path, stage):
     required = {
         1: {"contact_flags", "orig_frame_indices", "left_hand_mask_init", "right_hand_mask_init"},
+        "audit": {"instance_masks_packed", "instance_hand_near", "orig_frame_indices",
+                  "target_mask", "left_masks_packed", "right_masks_packed"},
         2: {"depth_maps", "obj_masks_packed", "T_world_from_cam", "intrinsics_px"},
         3: {s+"_"+k for s in ("left","right") for k in ("valid","joints_world","verts_world")},
         4: {"obj_pos_world", "obj_quat_wxyz", "left_joints_world", "right_joints_world"},

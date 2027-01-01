@@ -41,13 +41,15 @@ Mỗi video gốc có **5 hành động liên tiếp**, hai trước, một targ
 | Notebook | Input và cấu hình | Xử lý và output |
 |---|---|---|
 | [NB1](notebooks/nb1_stage1_egohos.ipynb) | `VIDEO_IN`, `OUT_DIR`. Kiểm tra `REPO_URL` còn placeholder và đường dẫn 5 clip cũ trong bản local. | EgoHOS, lấy mẫu mỗi 3 frame đã downsample, tìm mask tay, object, contact. Xuất `stage1/<stem>.npz`. |
-| [NB2](notebooks/nb2_stage2_sam2_moge.ipynb) | `VIDEO_IN`, `STAGE1_IN`, `OUT_DIR` | SAM 2.1 Hiera Large, MoGe-2 ViT-L, depth, intrinsics, mặt bàn, camera, mask và object proposals. Xuất `stage2/*.npz`. |
+| [NB2](notebooks/nb2_stage2_sam2.ipynb) | `VIDEO_IN`, `STAGE1_IN`, `SEMANTICS_IN`, `OUT_DIR` | SAM 2.1 theo dõi tay và vật. Xuất `stage2/audit/*.npz` và `stage2_diagnostics.zip`. |
+| [NB2b](notebooks/nb2b_verify_masks.ipynb) | Audit NB2, video NB0 khi cần | Kiểm chứng và sửa mask. Giữ `object_inventory.zip`. |
+| [NB2c](notebooks/nb2c_scene_clouds.ipynb) | NB0, audit NB2 và inventory NB2b | MoGe-2, camera và point cloud từng vật trong `scene3d/`. NB3 và NB4 bên dưới thuộc nhánh cũ, cần `stage2/*.npz` có geometry. |
 | [NB3](notebooks/nb3_stage3_hawor.ipynb) | `VIDEO_IN`, `STAGE2_IN`, `OUT_DIR`, MANO_LEFT/RIGHT.pkl, tùy chọn hawor-wheels. | HaWoR → MANO → căn chỉnh world. Xuất `stage3/*.npz` và report. |
 | [NB4](notebooks/nb4_stage4_5_track_mujoco.ipynb) | `VIDEO_IN`, `STAGE2_IN`, `STAGE3_IN`, `STAGE4_OUT`, `MUJOCO_OUT` | Stage 4 dựng asset, tracking và optimize. Stage 5 export, kiểm tra, render. Output `stage4/` và `mujoco_scenes/`. |
 
-NB1, NB2, NB4 còn đường dẫn ví dụ 5 clip. NB2/NB4 dùng find lấy thư mục stage đầu tiên nên cần kiểm tra biến nếu gắn nhiều dataset. NB3 để trống hai input sẽ tìm cặp `target_clips` và `stage2` có stem khớp. Nếu nhiều cặp hoặc dùng bộ khác hãy điền rõ. Đổi dataset, code, tracker hoặc config nên dùng session/thư mục output mới. Resume không kiểm tra toàn bộ fingerprint dữ liệu hay version.
+NB2 tự tìm nguồn duy nhất hoặc nhận đường dẫn cụ thể. NB4 dùng find lấy thư mục stage đầu tiên nên cần kiểm tra biến nếu gắn nhiều dataset. NB3 để trống hai input sẽ tìm cặp `target_clips` và `stage2` có stem khớp. Nếu nhiều cặp hoặc dùng bộ khác hãy điền rõ. Đổi dataset, code, tracker hoặc config nên dùng session/thư mục output mới. Resume không kiểm tra toàn bộ fingerprint dữ liệu hay version.
 
-**Phạm vi chạy lại**: đổi cắt video → NB0 trở đi. Đổi contact EgoHOS → NB1 trở đi. Đổi mask, depth, camera → NB2 trở đi. Đổi HaWoR/alignment → NB3 và NB4. Đổi asset, tracking, grasp, thêm dữ liệu skin vào NPZ → NB4. Nếu chỉ đổi renderer và Stage 4 đã lưu đủ trường, chạy riêng Stage 5 được. Sau sửa batch hiện tại có thể giữ NB1/NB2 hợp lệ.
+**Phạm vi chạy lại**: đổi cắt video → NB0 trở đi. Đổi contact EgoHOS → NB1 trở đi. Đổi mask SAM 2 → NB2 trở đi. Đổi depth, camera của nhánh mới → NB2c. Đổi HaWoR/alignment → NB3 và NB4. Đổi asset, tracking, grasp, thêm dữ liệu skin vào NPZ → NB4. Nếu chỉ đổi renderer và Stage 4 đã lưu đủ trường, chạy riêng Stage 5 được. Sau sửa batch hiện tại có thể giữ NB1/NB2 hợp lệ.
 
 ## 4. NB3 và vấn đề đang mở
 

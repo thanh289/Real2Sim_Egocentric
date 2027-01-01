@@ -1,4 +1,4 @@
-"""Stage 2. Optional P6.2 semantic tracking before geometry, or legacy single-object discovery."""
+"""Legacy single-object tabletop CLI for the original NB3 and NB4 workflow."""
 from __future__ import annotations
 
 import argparse
@@ -6,126 +6,27 @@ import csv
 import json
 from real2sim_ego import multi_object as multi, hand_identity
 from real2sim_ego.utils.ego_motion import camera_path, motion_seeds, rank_track
-import gc
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 import cv2
 import numpy as np
 from tqdm import tqdm
 from real2sim_ego.batch import run_batch
 
 from real2sim_ego.config import PipelineConfig, load_config
-from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
+from real2sim_ego.io_schema import save_stage_npz
 from real2sim_ego.utils.active_object_prompt import Frame0ObjectPrompt, discover_moved_object_prompt_frame0
 from real2sim_ego.utils.geometry3d import (
     fit_table_plane_ransac,
     stabilize_frame_to_table,
-    transform_points,
 )
-from real2sim_ego.utils.video import dump_frames_to_jpeg_dir, list_videos, read_video_frames
-
-
-def denormalize_moge_intrinsics(K_norm: np.ndarray, width: int, height: int) -> np.ndarray:
-    """Convert MoGe-2 normalized `(3, 3)` intrinsics into pixel-space intrinsics `K_px`."""
-    K_px = K_norm.astype(np.float64).copy()
-    if K_px[0, 0] < 10.0:
-        K_px[0, 0] *= float(width)
-        K_px[0, 2] *= float(width)
-        K_px[1, 1] *= float(height)
-        K_px[1, 2] *= float(height)
-    return K_px.astype(np.float32)
-
-
-def _free_torch_vram() -> None:
-    import torch
-
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-
-def run_sam2_hands_bidirectional(
-    tmp_jpeg_dir: Path,
-    num_frames: int,
-    height: int,
-    width: int,
-    s1_arrays: Dict[str, np.ndarray],
-    s1_meta: Dict[str, object],
-    model_id: str,
-    device: str,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Track left hand (`id=2`) and right hand (`id=3`) across all frames `0..T-1`."""
-    import torch
-    from sam2.sam2_video_predictor import SAM2VideoPredictor  # type: ignore
-
-    left_masks = np.zeros((num_frames, height, width), dtype=bool)
-    right_masks = np.zeros((num_frames, height, width), dtype=bool)
-
-    l_idx = int(s1_meta.get("left_init_frame_idx", -1))
-    r_idx = int(s1_meta.get("right_init_frame_idx", -1))
-    has_l = l_idx >= 0 and np.count_nonzero(s1_arrays.get("left_hand_mask_init", 0)) > 0
-    has_r = r_idx >= 0 and np.count_nonzero(s1_arrays.get("right_hand_mask_init", 0)) > 0
-    if not has_l and not has_r:
-        return left_masks, right_masks
-
-    valid_hand_frames = ([l_idx] if has_l else []) + ([r_idx] if has_r else [])
-    min_f = min(valid_hand_frames)
-    max_f = max(valid_hand_frames)
-
-    dev = torch.device(device)
-    if dev.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.set_device(dev)
-    predictor = SAM2VideoPredictor.from_pretrained(model_id, device=dev).to(dev).eval()
-
-    def _register_hands(state: object) -> None:
-        for f_i, oid, m_key, b_key, flag in [
-            (l_idx, 2, "left_hand_mask_init", "left_hand_box_xyxy", has_l),
-            (r_idx, 3, "right_hand_mask_init", "right_hand_box_xyxy", has_r),
-        ]:
-            if not flag:
-                continue
-            if hasattr(predictor, "add_new_mask"):
-                mask_t = torch.from_numpy(s1_arrays[m_key] > 0).to(device=dev)
-                predictor.add_new_mask(state, frame_idx=f_i, obj_id=oid, mask=mask_t)
-            else:
-                box_t = torch.from_numpy(s1_arrays[b_key].astype(np.float32)).to(device=dev)
-                predictor.add_new_points_or_box(state, frame_idx=f_i, obj_id=oid, box=box_t)
-
-    amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
-    try:
-        with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, enabled=(dev.type == "cuda")):
-            state_fwd = predictor.init_state(video_path=str(tmp_jpeg_dir))
-            _register_hands(state_fwd)
-            for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
-                state_fwd, start_frame_idx=min_f, reverse=False
-            ):
-                for i, oid in enumerate(obj_ids):
-                    m = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
-                    if oid == 2:
-                        left_masks[f_idx] = m
-                    elif oid == 3:
-                        right_masks[f_idx] = m
-
-            if max_f > 0:
-                del state_fwd
-                state_bwd = predictor.init_state(video_path=str(tmp_jpeg_dir))
-                _register_hands(state_bwd)
-                for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(
-                    state_bwd, start_frame_idx=max_f, reverse=True
-                ):
-                    for i, oid in enumerate(obj_ids):
-                        m = (mask_logits[i, 0] > 0.0).detach().cpu().numpy()
-                        if oid == 2 and not np.any(left_masks[f_idx]):
-                            left_masks[f_idx] = m
-                        elif oid == 3 and not np.any(right_masks[f_idx]):
-                            right_masks[f_idx] = m
-    finally:
-        del predictor
-        _free_torch_vram()
-
-    return left_masks, right_masks
+from real2sim_ego.utils.video import dump_frames_to_jpeg_dir, list_videos
+from real2sim_ego.stages.stage2_sam2 import (
+    _free_torch_vram, read_clip, run_sam2_hands_bidirectional, track_instances,
+)
+from real2sim_ego.utils.moge import denormalize_moge_intrinsics, load_moge2_model
 
 
 def run_sam2_single_object_from_frame0(
@@ -212,23 +113,6 @@ def run_sam2_single_object_from_frame0(
         _free_torch_vram()
 
     return obj_masks
-
-
-def load_moge2_model(model_id: str, device: str) -> object:
-    import torch
-    from moge.model.v2 import MoGeModel  # type: ignore
-
-    candidates = [model_id, "Ruicheng/moge-2-vitl-normal", "microsoft/moge-2-vitl-normal"]
-    last_err: Exception | None = None
-    for cid in dict.fromkeys(candidates):
-        try:
-            model = MoGeModel.from_pretrained(cid).to(device).eval()
-            if device.startswith("cuda") and torch.cuda.is_available():
-                model = model.half()
-            return model
-        except Exception as exc:  # pragma: no cover
-            last_err = exc
-    raise RuntimeError(f"Failed to load MoGe-2 from {candidates}: {last_err}")
 
 
 def run_moge2_table_and_elevation(
@@ -382,11 +266,7 @@ def main() -> None:
     parser.add_argument("--num_shards", type=int, default=1)
     parser.add_argument("--shard_id", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--masks_only", action="store_true",
-                        help="Produce semantic audits only. Defer all depth to NB2c.")
     args = parser.parse_args()
-    if args.masks_only and not args.semantics:
-        parser.error("--masks_only requires --semantics")
 
     cfg = load_config(args.config)
     videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
@@ -406,8 +286,6 @@ def main() -> None:
     inputs = dict(mode="6.2.1" if scenes else "baseline", stage1=str(Path(args.stage1_dir).resolve()),
                   videos=[str(v.resolve()) for v in videos], config=str(cfg),
                   results=[scenes.index.get(v.name, {}).get("result_id") for v in videos] if scenes else [])
-    if args.masks_only:
-        inputs["mode"] = "audit_only"
     if marker.exists():
         if json.loads(marker.read_text(encoding="utf8")) != inputs:
             raise ValueError("Stage 2 inputs changed. Choose a fresh OUT_DIR.")
@@ -416,99 +294,23 @@ def main() -> None:
     marker.write_text(json.dumps(inputs), encoding="utf8")
 
     def process(vid, row):
-        if args.masks_only and not args.overwrite:
-            previous = audit/(vid.stem+".npz")
-            if previous.is_file() and all((audit/(vid.stem+ext)).exists() for ext in (".jpg",".json")):
-                with np.load(previous, allow_pickle=False) as saved:
-                    info = json.loads(str(saved["__meta_json__"].item()))
-                if info["semantic_result_id"] == scenes.index.get(vid.name, {}).get("result_id"):
-                    row.update(status="RESUMED", supported=info["supported"], primary=info["primary"])
-                    return
-        s1_path = Path(args.stage1_dir) / f"{vid.stem}.npz"
-        out_npz = out_root / f"{vid.stem}.npz"
-        for required in (s1_path,):
-            if not required.is_file():
-                row.update(status="MISSING_INPUT", reason=str(required))
-                return
-
-        s1_arrays, s1_meta = load_stage_npz(s1_path)
-        has_any_hand = (
-            int(s1_meta.get("left_init_frame_idx", -1)) >= 0
-            or int(s1_meta.get("right_init_frame_idx", -1)) >= 0
-        )
-        if not has_any_hand and not s1_meta.get("has_valid_contact", False):
-            tqdm.write(f"[Stage 2] Skipping {vid.name} (no hands detected in Stage 1).")
-            row.update(status="NO_VALID_HAND", reason="No Stage 1 detection")
+        clip = read_clip(vid, row, args, cfg)
+        if clip is None:
             return
-
-        frames_rgb, eff_fps, indices = read_video_frames(
-            vid, target_fps=cfg.video.target_fps, max_long_side=cfg.video.max_long_side
-        )
+        s1_arrays, s1_meta, frames_rgb, eff_fps, indices = clip
         T, H, W, _ = frames_rgb.shape
-
-        if scenes:
-            if (s1_meta["video_name"] != vid.stem or not np.array_equal(indices, s1_arrays["orig_frame_indices"])
-                    or (H,W) != (s1_meta["height"], s1_meta["width"])):
-                raise ValueError("NB1 video dimensions or frame indices mismatch")
-            if vid.name not in manifest:
-                raise ValueError("Video missing from targets.csv")
-            try:
-                data = scenes.load(vid, manifest[vid.name])
-            except FileNotFoundError as exc:
-                row.update(status="MISSING_INPUT", reason=str(exc))
-                return
-            plans, target = multi.proposals(data, indices, (H,W))
+        out_npz = out_root / f"{vid.stem}.npz"
         tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_frames_"))
         try:
             dump_frames_to_jpeg_dir(frames_rgb, tmp_dir)
-
-            # 1. Track Left & Right Hands across 0..T-1 via SAM 2, then free VRAM
-            def propagate(arrays, meta):
-                return run_sam2_hands_bidirectional(
-                    tmp_jpeg_dir=tmp_dir, num_frames=T, height=H, width=W,
-                    s1_arrays=arrays, s1_meta=meta, model_id=cfg.stage2_geometry.sam2_model_id,
-                    device=args.device)
-
             if scenes:
-                hands, hand_report = hand_identity.recover(s1_arrays, s1_meta, target, propagate)
-                left_masks, right_masks = hands
-                row.update(hand_attempts=len(hand_report["attempts"]), suppressed=hand_report["suppressed"])
-                multi.add_contact_prompts(plans, s1_arrays, hands, indices, target, frames_rgb)
-            else:
-                left_masks, right_masks = propagate(s1_arrays, s1_meta)
-
-            from sam2.sam2_video_predictor import SAM2VideoPredictor
-            if scenes:
-                hands = left_masks, right_masks
-                if any(p["prompts"] for p in plans):
-                    predictor = SAM2VideoPredictor.from_pretrained(
-                        cfg.stage2_geometry.sam2_model_id, device=args.device).to(args.device).eval()
-                    try:
-                        tracks = multi.sam_tracks(predictor, tmp_dir, args.device, (T,H,W), plans)
-                        try:
-                            extra, report = multi.evaluate(plans, tracks, hands, target, indices)
-                        finally:
-                            tracks.close()
-                    finally:
-                        del predictor
-                        _free_torch_vram()
-                else:
-                    extra, report = multi.evaluate(plans, (), hands, target, indices)
-                report.update(hand_tracking=hand_report, video=vid.name, semantic_result_id=data["result_id"], action=data["scene"]["action"],
-                              support_hint=data["scene"].get("support","uncertain"),
-                              height=H, width=W, fps=eff_fps)
-                row.update(semantic_primary=report["semantic_primary"], primary=report["primary"], supported=report["supported"],
-                           tracked=len(report["instance_ids"]))
-                # Preserve all 2D results independently of the legacy table/rigid pipeline.
-                seeds = {k: v for k, v in s1_arrays.items() if k.startswith(("hand_seed_", "hand_sample"))}
-                save_stage_npz(audit/(vid.stem+".npz"), dict(extra, **seeds,
-                               left_masks_packed=np.packbits(left_masks, axis=-1),
-                               right_masks_packed=np.packbits(right_masks, axis=-1)), report)
-                multi.audit_image(audit/(vid.stem+".jpg"), frames_rgb, hands, extra, report)
-                report["preview"] = multi.audit_video(audit/(vid.stem+".mp4"), frames_rgb, hands,
-                                                       extra, report, eff_fps)
-                (audit/(vid.stem+".json")).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
-                if args.masks_only or not report["primary"]:
+                result = track_instances(vid, row, clip, scenes, manifest, tmp_dir, audit,
+                                         cfg.stage2_geometry.sam2_model_id, args.device)
+                if result is None:
+                    return
+                (left_masks, right_masks), extra, report = result
+                hand_report = report["hand_tracking"]
+                if not report["primary"]:
                     row["status"] = "MASKS_ONLY" if report["supported"] else "NO_SUPPORTED_TRACK"
                     return
                 obj_masks = multi.unpack(extra, report, report["primary"], W)
@@ -518,6 +320,11 @@ def main() -> None:
                 for key in report["supported"]:
                     if key != report["primary"]:
                         camera_exclusion |= multi.unpack(extra, report, key, W)
+
+            else:
+                from sam2.sam2_video_predictor import SAM2VideoPredictor
+                left_masks, right_masks = run_sam2_hands_bidirectional(
+                    tmp_dir, T, H, W, s1_arrays, s1_meta, cfg.stage2_geometry.sam2_model_id, args.device)
 
             # 2. Run MoGe-2 across 0..T-1 to lock z=0 table plane & obtain 3D tabletop height maps, then free VRAM
             moge_model = load_moge2_model(cfg.stage2_geometry.moge_model_id, device=args.device)

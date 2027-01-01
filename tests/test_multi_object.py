@@ -13,7 +13,7 @@ import numpy as np
 
 from real2sim_ego import multi_object as multi
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
-from real2sim_ego.stages import stage2_sam2_moge as stage
+from real2sim_ego.stages import stage2_sam2 as masks, stage2_sam2_moge as stage
 from real2sim_ego.scene_graph import select_objects
 
 
@@ -150,7 +150,7 @@ class MultiTest(unittest.TestCase):
                         table_inliers_0=np.ones((64,80)), camera_inliers=np.zeros(6),
                         camera_error_px=np.zeros(6), camera_ratio=np.zeros(6))
             with patch.object(sys,"argv",argv), patch.dict(sys.modules,{"sam2.sam2_video_predictor": mod}), \
-                    patch.object(stage,"run_sam2_hands_bidirectional",return_value=self.hands), \
+                    patch.object(masks,"run_sam2_hands_bidirectional",return_value=self.hands), \
                     patch.object(stage,"load_moge2_model"), patch.object(stage,"camera_path"), \
                     patch.object(stage,"run_moge2_table_and_elevation",
                                  return_value=(geom,np.zeros((64,80,3)),None)):
@@ -166,16 +166,30 @@ class MultiTest(unittest.TestCase):
                 self.assertTrue((out/"audit/trial.npz").exists())
                 stage.main()
                 self.assertEqual(json.loads((out/"stage2_report.json").read_text())["counts"], {"RESUMED":1})
-                masks_only = root/"segmentation"
-                with patch.object(sys, "argv", argv+["--out_dir",str(masks_only),"--masks_only"]), \
-                        patch.object(stage, "load_moge2_model") as load_depth:
-                    stage.main()
-                    self.assertTrue((masks_only/"audit/trial.npz").exists())
-                    self.assertFalse((masks_only/"trial.npz").exists())
-                    stage.main()
-                    self.assertEqual(json.loads((masks_only/"stage2_report.json").read_text())["counts"],
-                                     {"RESUMED":1})
-                    load_depth.assert_not_called()
+                segmentation = root/"segmentation"
+                with self.assertRaisesRegex(ValueError, "fresh OUT_DIR"):
+                    masks.main()
+                with patch.object(sys, "argv", argv+["--out_dir",str(segmentation)]), \
+                        patch.dict(sys.modules, {"moge": None, "real2sim_ego.utils.moge": None,
+                                                "real2sim_ego.stages.stage2_sam2_moge": None}):
+                    masks.main()
+                    path = segmentation/"audit/trial.npz"
+                    def counts():
+                        return json.loads((segmentation/"stage2_report.json").read_text())["counts"]
+                    self.assertEqual(counts(), {"OK":1})
+                    audit, info = load_stage_npz(path)
+                    self.assertEqual(info["supported"], report["supported"])
+                    for key in ("left_masks_packed", "right_masks_packed", "instance_masks_packed",
+                                "instance_hand_near", "orig_frame_indices", "target_mask"):
+                        np.testing.assert_array_equal(audit[key], arrays[key])
+                    self.assertNotIn("depth_maps", audit)
+                    self.assertFalse((segmentation/"trial.npz").exists())
+                    masks.main()
+                    self.assertEqual(counts(), {"RESUMED":1})
+                    path.write_bytes(b"incomplete")
+                    masks.main()
+                    self.assertEqual(counts(), {"OK":1})
+                    self.assertEqual(load_stage_npz(path)[1]["video"], "trial.mp4")
 
 
 if __name__ == "__main__":

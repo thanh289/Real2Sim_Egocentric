@@ -134,7 +134,7 @@ class GeometryTest(unittest.TestCase):
                 return dict(depth=torch.full((h,w),.75), mask=torch.ones(h,w),
                             intrinsics=torch.tensor([[1.,0.,.5],[0.,1.,.5],[0.,0.,1.]]))
         provider = stage.DepthProvider("cpu","fake")
-        with patch("real2sim_ego.stages.stage2_sam2_moge.load_moge2_model",
+        with patch("real2sim_ego.utils.moge.load_moge2_model",
                    return_value=Model()) as load:
             for _ in range(2):
                 d, v, K = provider.infer(example()[0][:1])

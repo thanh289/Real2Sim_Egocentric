@@ -1,12 +1,12 @@
 # Real2Sim_Egocentric (Human Video $\rightarrow$ MuJoCo)
 
-Real2Sim for egocentric RGB manipulation videos. NB2c reconstructs multi-object point clouds in an estimated metric camera frame. The existing NB3–NB4 simulation path still uses the single-object tabletop output from NB2.
+Real2Sim for egocentric RGB manipulation videos. NB2c reconstructs multi-object point clouds in an estimated metric camera frame. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c. NB3–NB4 still require the legacy single-object tabletop geometry.
 
 ## P6.3.1 and P6.3.2 · Scene geometry and object clouds
 
 Run [NB2c](notebooks/nb2c_scene_clouds.ipynb) after NB2b on a private Kaggle notebook with Internet and one or two T4s. No API key is needed. Use the same NB0 `target_clips/`, NB2 `stage2/audit/*.npz` or `stage2_diagnostics.zip`, and NB2b `object_inventory.zip` or its extracted directory. Keep the original audit intact. The inventory binds masks to the audit via SHA-256. Diagnostics JPEGs or a report alone cannot replace those inputs.
 
-For a completed batch, run NB2c directly. The full NB2 stage2 directory enables reuse of matching depth maps and intrinsics. NB2c ignores the legacy table coordinates, runs MoGe-2 once per missing depth frame and optionally caches new depth. For future batches that only need NB2c, set `MASKS_ONLY=True` in NB2 with a fresh output folder to skip all legacy geometry. Keep the default False when NB3 will be run.
+For a completed batch, run NB2c directly. A full stage2 directory from an older batch enables reuse of matching depth maps and intrinsics. NB2c ignores the legacy table coordinates, runs MoGe-2 once per missing depth frame and optionally caches new depth. For new batches, [NB2](notebooks/nb2_stage2_sam2.ipynb) installs SAM 2 and produces 2D tracks. NB2c handles all depth inference.
 
 The anchor is a TARGET frame selected for object visibility and background features. Each object's best frame may differ. Forward and reverse background feature tracking, PnP RANSAC and static landmark depth checks estimate camera motion relative to the anchor. Failed poses are NaN. A background plane is reported only as a bounded candidate when nearby objects provide repeated geometric support. It never establishes gravity or shifts the coordinate origin.
 
@@ -27,7 +27,7 @@ Rigid tracks attempt forward/backward optical flow, Kabsch RANSAC and trimmed po
 
 WORLD indicates a localized object, CAMERA_ONLY an isolated observation and NO_DEPTH insufficient samples. A clip may be PARTIAL even when it has usable objects. NO_KEEP preserves the upstream empty selection. Quality labels and geometric thresholds are provisional. Inspect the anchor, trusted frame fraction, observed spans, registration errors and depth scale range. Use the current report to select outputs, especially after changing the clip limit.
 
-## P6.1 · Optional scene analysis before GPU inference
+## P6.1 · Scene analysis for multi-object tracking
 
 1. Run [NB0](notebooks/nb0_prepare_target_clips.ipynb) to prepare a private dataset containing both `targets.csv` and `target_clips/`. Defaults select ten clips with 0.5 seconds of context on each side. Selection is independent of model prompts.
 2. Run [NB0b](notebooks/nb0b_semantics.ipynb) on CPU with Internet and Kaggle Secret `ANTHROPIC_API_KEY`. The notebook pulls this repository. Use only data cleared for processing by Anthropic. Each request sends sampled JPEGs and, by default, a caption. Set `LIMIT = 1` for a cost check. Keep outputs private.
@@ -63,7 +63,7 @@ The batch follows the verification report, including its clip limit. Each row mu
 - CONTEXT separates supports and incidental objects. REVIEW retains unresolved contradictions in the report. REJECT and DUPLICATE exclude false positives and redundant masks. REPAIR marks outstanding problems. Accepted replacements are exported with reason `repaired`.
 - Roles are semantic hypotheses. Left/right counts describe 2D proximity during expected frames. They cannot establish a grasp. Indirect tracks depend on a retained direct partner. Multiple kept objects can coexist, including stationary ones.
 
-`object_inventory.zip` includes the report and `inventory/<stem>.npz` per successful or empty clip. After extraction, use `load_stage_npz` and `multi_object.unpack(arrays, meta, object_id, meta["width"])`. The first dimension follows `meta["instance_ids"]` in semantic ID order of the selected tracks. Use `objects[].mask_index` inside this archive and `tracks[].source_index` for the original audit. Frame indices, TARGET flags and hand proximity remain aligned with NB2. NB3 and the rigid 3D pipeline still use the original NB2 geometry and primary. The inventory is a separate multi-object 2D output.
+`object_inventory.zip` includes the report and `inventory/<stem>.npz` per successful or empty clip. After extraction, use `load_stage_npz` and `multi_object.unpack(arrays, meta, object_id, meta["width"])`. The first dimension follows `meta["instance_ids"]` in semantic ID order of the selected tracks. Use `objects[].mask_index` inside this archive and `tracks[].source_index` for the original audit. Frame indices, TARGET flags and hand proximity remain aligned with NB2. Pass the inventory and matching NB2 audit to NB2c.
 
 ## P6.2.2 · Optional mask verification
 
@@ -79,22 +79,26 @@ NB2 records seed choices, overlap and visibility in `hand_tracking`. Repeated ov
 
 Single-seed review tracks can qualify with consistent motion, stable masks and sustained hand proximity. When a semantic object has no box, optional EgoHOS and background-relative motion proposals use separate IDs. Their identity remains unverified. `semantic_primary` names the highest-priority supported interaction object. `primary` is the compatible proxy for the legacy 3D pipeline. Either can be absent. Each audit includes a labeled MP4 when encoding succeeds.
 
-Run [NB1](notebooks/nb1_stage1_egohos.ipynb) on the exact NB0 videos. Attach NB0, NB1 and the matching NB0b output (6.1.2 or newer) to [NB2](notebooks/nb2_stage2_sam2_moge.ipynb). Use two T4s. NB2 reads a folder containing `semantic_report.json` or a diagnostics ZIP directly. No API credentials are used. Set BASELINE=True and use a new OUT_DIR for the original pipeline. Use a fresh output folder after changing inputs or code.
+Run [NB1](notebooks/nb1_stage1_egohos.ipynb) on the exact NB0 videos. Attach NB0, NB1 and the matching NB0b output (6.1.2 or newer) to [NB2](notebooks/nb2_stage2_sam2.ipynb). Use two T4s. NB2 reads a folder containing `semantic_report.json` or a diagnostics ZIP directly. No API credentials are used. Use a fresh output folder after changing inputs or code.
 
 NB2 re-evaluates object roles and maps anchors to sampled target frames. It runs independent forward and backward SAM2 tracks from up to two seeds per object. Ranking considers mask overlap with its seed box, hand contamination, target coverage, proximity to the expected hands and relative image motion. Still holds are valid. Review tracks require agreement across two seeds. All thresholds are provisional. Inspect `stage2_diagnostics.zip` before relying on the results.
 
 - In `stage2/audit/<stem>.npz`, unpack `instance_masks_packed` with `np.unpackbits(packed, axis=-1, count=meta["width"])` for [object, time, height, width]. ID order follows `meta["instance_ids"]`. This includes uncertain and duplicate hypotheses. Filter with `meta["supported"]`. The two columns of `instance_hand_near` are left and right image proximity. `orig_frame_indices` maps back to NB0. `target_mask` excludes padding from scoring.
 - SUPPORTED is a 2D heuristic. It does not establish object identity, depth, grasp stability or a successful manipulation. A thin contour with a question mark marks a track needing inspection. NO_BOX has no usable target seed. CONTEXT skips propagation.
-- MASKS_ONLY and NO_SUPPORTED_TRACK retain audit files. Only a supported direct track classified as rigid, mixed or unknown can be the legacy primary. Top-level `stage2/<stem>.npz` keeps the extra instances alongside the primary's original keys. The existing geometry path still assumes a tabletop and NB4 reconstructs one object. Audit outputs are written before MoGe so geometry failures can be examined independently.
+- OK and NO_SUPPORTED_TRACK retain audit files. RESUMED indicates a previously saved audit. The legacy primary ID is retained for compatibility. NB2b and NB2c work with the full instance list.
 
-Run `python tests/test_multi_object.py` with `src` on PYTHONPATH. Integration tests use a real MP4 and simulated SAM2 and MoGe outputs.
+Run `python tests/test_multi_object.py` with `src` on PYTHONPATH. The integration test compares the new and legacy 2D outputs using simulated model predictions.
 
-## Pipeline Architecture (V1 — Optimized for `VS Code -> GitHub -> Kaggle 2x Tesla T4`)
+## Pipeline architecture
+
+NB3–NB4 below belong to the legacy simulation workflow. Their input is the original top-level `stage2/<stem>.npz`.
 
 | Stage | Kaggle Notebook | Core Models / Algorithms | Function (1-line summary) | Peak VRAM |
 | :---: | :--- | :--- | :--- | :---: |
 | **1** | `nb1_stage1_egohos.ipynb` | `EgoHOS` + Connected-Component Contact Filter | Locate active contact frame & isolate only the single touched object component. | ~4 GB |
-| **2** | `nb2_stage2_sam2_moge.ipynb` | `SAM 2.1` (Fwd + `reverse=True`) + `MoGe-2` + `RANSAC` | Track 2D masks back to unoccluded Frame 0; recover metric 3D pointmaps & lock tabletop at `z = 0`. | ~4 GB |
+| **2** | `nb2_stage2_sam2.ipynb` | SAM 2.1 | Track hands and objects in 2D. | — |
+| **2b** | `nb2b_verify_masks.ipynb` | VLM and optional SAM 2 repair | Verify identities and export the inventory. | — |
+| **2c** | `nb2c_scene_clouds.ipynb` | MoGe-2, PnP and ICP | Estimate scene geometry and multi-object point clouds. | — |
 | **3** | `nb3_stage3_hawor.ipynb` | `HaWoR` (primary 4D) / `WiLoR` (fallback) | Track smooth 4D left/right MANO hands (with motion infilling) & align to `MoGe-2`'s `z = 0` table frame. | ~10–14 GB |
 | **4** | `nb4_stage4_5_track_mujoco.ipynb` | `2.5D Extrude / Box / CoACD` + `SpaTrackerV2` + `Kabsch` + `PyTorch Opt` | Build watertight asset (`>= 8mm` collision thickness for thin parts), solve 6DoF trajectory, and eliminate table/object penetration. | ~6–8 GB |
 | **5** | `nb4_stage4_5_track_mujoco.ipynb` | `Auto-Filter` + `MJCF Generator` + `MuJoCo EGL` | Reject noisy edge-case reconstructions, export `scene.xml` + `trajectory.npz`, and render headless `preview.mp4`. | ~1 GB |
@@ -114,7 +118,9 @@ Real2Sim_Egocentric/
 │   │   └── mesh_ops.py                   # OBB/Cylinder/2.5D extrusion, >=8mm thin-part clamp, CoACD
 │   └── stages/
 │       ├── stage1_egohos.py              # Stage 1 CLI
-│       ├── stage2_sam2_moge.py           # Stage 2 CLI
+│       ├── stage2_sam2.py                # NB2 mask tracking
+│       ├── stage2c_clouds.py             # NB2c depth and point clouds
+│       ├── stage2_sam2_moge.py           # Legacy tabletop CLI for NB3
 │       ├── stage3_hand_4d.py             # Stage 3 CLI (HaWoR & WiLoR backends)
 │       ├── stage4_asset_track_opt.py     # Stage 4 CLI (Asset + 6DoF + PyTorch Contact Opt)
 │       └── stage5_mujoco_export.py       # Stage 5 CLI (Auto-Filter + MJCF XML + Local 3D Viewer)
@@ -144,9 +150,8 @@ python -m real2sim_ego.stages.stage5_mujoco_export --view_scene outputs/smoke_mu
 ### 2. Running Batch Videos on Kaggle (`2x Tesla T4`)
 
 1. Push this repository to your GitHub account.
-2. Upload `MANO_LEFT.pkl` and `MANO_RIGHT.pkl` once as a **Private Kaggle Dataset** named `mano-models`.
-3. Import the 4 thin notebooks in `notebooks/` into Kaggle (enable **Internet** and **GPU T4 x2**):
-   - Run **Notebook 1** $\rightarrow$ Save Version.
-   - Attach Notebook 1's output to **Notebook 2** $\rightarrow$ Run & Save Version.
-   - Attach Notebook 2's output + `mano-models` to **Notebook 3** $\rightarrow$ Run & Save Version *(after the first run, optionally save `/kaggle/working/hawor_built_wheels` as dataset `hawor-wheels` for 5-second future installs)*.
-   - Attach Notebook 2 & 3 outputs to **Notebook 4** $\rightarrow$ produces filtered `mujoco_scenes/<video>/{scene.xml, trajectory.npz, preview.mp4}` and `batch_filter_report.json`.
+2. Start with NB0. Use the same target clips for NB0b and NB1. Attach both outputs and the NB0 dataset to NB2.
+3. Give NB2b the original NB2 audit and NB0 clips. Keep `object_inventory.zip` for NB2c.
+4. Attach those same clips and audit plus the inventory to NB2c. Keep `scene3d/` and `scene_report.json`.
+
+For the legacy NB3–NB4 workflow, use existing single-object geometry or install MoGe separately alongside SAM 2 and run `python -m real2sim_ego.stages.stage2_sam2_moge --help` for the standalone CLI. Use a separate output directory. NB3 also needs a private MANO dataset.

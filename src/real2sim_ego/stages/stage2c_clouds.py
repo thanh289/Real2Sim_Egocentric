@@ -111,7 +111,7 @@ class DepthProvider:
 
     def infer(self, frames):
         import torch
-        from .stage2_sam2_moge import denormalize_moge_intrinsics, load_moge2_model
+        from ..utils.moge import denormalize_moge_intrinsics, load_moge2_model
         if self.model is None:
             self.model = load_moge2_model(self.model_id, self.device)
         n, h, w = frames.shape[:3]
