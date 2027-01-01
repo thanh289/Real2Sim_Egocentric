@@ -12,19 +12,23 @@ Each scene JSON contains stable object IDs within a clip, roles, physical types,
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
 
-## P6.2.4 · Transfer roles and selective SAM2 repair
+## P6.2.4.1 · Transfer roles and selective SAM2 repair
 
 Use [NB2b](notebooks/nb2b_verify_masks.ipynb) with the original NB2 `audit/*.npz` or diagnostics ZIP. Use a fresh Kaggle session after updating source.
 
-- The default `MODE="fuse_only"` replays an existing `verification_report.json`, its directory, or either verification ZIP without an API call. It cannot recover a transfer direction absent from older reports.
+- The default `MODE="fuse_only"` replays an existing `verification_report.json`, its directory, or either verification ZIP without an API call. Older reports lack the three observations required for direction. Qualifying participants are exported as `endpoint`.
 - `MODE="verify_and_fuse"` runs a new verification first. New NB0b and NB2b responses can distinguish transfer sources and destinations from incidental nearby containers. New verification can classify existing mask proposals. Objects that were never tracked need a new upstream run. DRY_RUN only renders previews in this mode.
 - The default `ENABLE_REPAIR=True` requires a GPU, Internet for SAM2, and matching NB0 `target_clips` in **either** mode. Set it to False for CPU-only classification. CPU replay needs no RGB. The original NB2 data is never overwritten.
 
 Stable, visually verified transfer endpoints can be retained without hand contact. An endpoint that is also held can receive an optional retry while retaining its original mask if repair fails. Relative motion labels describe image-space motion and can be affected by egocentric camera movement. They do not prove a physical grasp.
 
+Use `objects[].transfer_role` in the final inventory. Direction requires two distinct high-confidence matched masks, compatible role hypotheses and ordered pickup, carrying and release frames in the sampled evidence. The VLM must follow the material being moved. An empty tool's path alone cannot establish direction. The checks validate the reported chronology, not the underlying action. Raw VLM claims remain in the audit for comparison. The 3D branch does not use transfer direction.
+
 For incomplete masks, gaps to the expected hand or weak fragmented tools, NB2b tries up to MAX_ATTEMPTS (1 or 2) seeds per object. It expands the prompt toward the relevant hand and propagates SAM2 in both directions. A retry must improve sustained proximity or temporal consistency while preserving the original region. Checks reject disconnected growth, leakage, overlap and unstable tracks. Thresholds are provisional. An unrepairable mask remains excluded unless independently retained as an endpoint. The system cannot recover objects with no initial mask.
 
 Inspect `repair_diagnostics.zip` for the report and before/after JPEGs. ACCEPT labels a candidate passing the gates. Check `tracks[].repair.selected_seed` and the final KEEP decision for the exported mask. Inspect `repairs.ERROR` separately from batch clip status.
+
+For contact gaps, new mask pixels are limited to the region between the object and expected hand. SAM2 must supply every pixel. The selection ranks passing candidates by contact gain, RGB edge support, temporal gain and retention. Thin tool extensions crossing another mask may count as plausible occlusion if they follow image edges and have consistent motion. This heuristic cannot recover true depth order. The attempts table reports `trimmed_pixels`, `edge_support`, `possible_occlusion_pixels` and the remaining `unexplained_overlap`.
 
 ## Multi-object inventory after NB2
 

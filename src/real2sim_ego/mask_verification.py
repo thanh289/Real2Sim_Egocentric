@@ -1,4 +1,4 @@
-"""Optional P6.2.2 semantic verification of NB2 masks. Never modifies stage2."""
+"""Semantic verification of NB2 masks. Never modifies stage2."""
 import base64
 from collections import Counter
 import hashlib
@@ -14,7 +14,8 @@ import numpy as np
 from .scene_graph import CONF, INT, TEXT, _check, choice, many, record
 from .semantics import save
 
-SCHEMA = record(results=many(record(
+TRANSFER = record(source_mask=TEXT, destination_mask=TEXT, pickup=INT, carrying=INT, release=INT)
+SCHEMA = record(transfers=many(TRANSFER), results=many(record(
     mask_id=TEXT, verdict=choice("match partial wrong uncertain"),
     object_id=TEXT, confidence=CONF, transfer_role=choice("source destination endpoint none"),
     evidence_frame=INT, evidence=TEXT, missing_parts=TEXT)))
@@ -26,6 +27,11 @@ stationary by either hand, tools and stationary transfer endpoints. Set transfer
 to source or destination only when an item visibly leaves or arrives there. Use
 endpoint if transfer is visible but direction unclear; otherwise none. A container
 near a hand or a tool is insufficient. Compare multiple frames for this evidence.
+Follow the transferred material, not the initial position or return stroke of
+an empty tool. For transfers report the two endpoint M labels and three distinct
+sampled frame numbers in order: pickup at the source, carrying the SAME material
+away, release or visible arrival at the destination. Use [] if any step is hidden,
+ambiguous or not sampled. Do not fill missing steps from the action hint.
 Distinguish passing over an object from actually holding it. Inspect where each
 gripping hand meets the contour; mark a missing shaft, tip or handle partial.
 A pile is not one part, paper behind a tiny object
@@ -182,8 +188,34 @@ def views(video, meta, arrays, candidates, budget):
     return images, {k: v for k, v in shown.items() if v}, duplicates
 
 
+def confirmed_transfers(events, rows, shown, inventory):
+    """An invalid direction must not invalidate either object's mask."""
+    by_label = {r["mask_id"]: r for r in rows}
+    frames = {t for times in shown.values() for t in times}
+    valid = []
+    for event in events:
+        source, dest = event["source_mask"], event["destination_mask"]
+        a, b, c = (event[name] for name in ("pickup", "carrying", "release"))
+        if not (a < b < c and a in shown.get(source, []) and b in frames and c in shown.get(dest, [])):
+            continue
+        if source not in by_label or dest not in by_label:
+            continue
+        if by_label[source]["object_id"] == by_label[dest]["object_id"]:
+            continue
+        for label, role in ((source, "source"), (dest, "destination")):
+            answer = by_label[label]
+            declared = set(inventory.get(answer["object_id"], {}).get("roles", [])) & {"source", "destination"}
+            if (answer.get("transfer_role") != role or answer["verdict"] != "match"
+                    or answer["confidence"] != "high" or (declared and declared != {role})):
+                break
+        else:
+            valid.append(event)
+    return valid
+
+
 def decide(raw, meta, candidates, inventory, shown):
-    rows = _check(raw, SCHEMA, "verification")["results"]
+    validated = _check(raw, SCHEMA, "verification")
+    rows = validated["results"]
     if Counter(r["mask_id"] for r in rows) != Counter(shown.keys()):
         raise ValueError("missing, repeated or unknown mask")
     counts = Counter(r["object_id"] for r in rows if r["object_id"])
@@ -206,6 +238,7 @@ def decide(raw, meta, candidates, inventory, shown):
                                      **inventory[obj])
         r.update(source_id=key, decision=decision)
     return dict(results=rows, verified=verified,
+                transfers=confirmed_transfers(validated["transfers"], rows, shown, inventory),
                 unverified_objects=sorted(set(inventory) - set(verified)))
 
 
@@ -237,7 +270,7 @@ def verify_one(stem, data, videos, out, client, model, budget, verify_all, refre
         candidates, inventory, flagged = plan(meta)
         report = dict(video=meta["video"], semantic_result_id=meta["semantic_result_id"],
                       audit_sha256=digest, nb2_primary=meta["primary"], candidates=candidates,
-                      inventory=inventory, model=model, version="6.2.2")
+                      inventory=inventory, model=model, version="6.2.4.1")
         if not candidates or not (flagged or verify_all):
             return dict(report, status="NO_MASK" if not candidates else "SKIPPED")
         images, shown, duplicates = views(videos / meta["video"], meta, arrays, candidates, budget)

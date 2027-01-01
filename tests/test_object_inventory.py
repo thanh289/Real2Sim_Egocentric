@@ -68,6 +68,18 @@ class TestInventory(unittest.TestCase):
         self.assertEqual([t["decision"] for t in result["tracks"]], ["REPAIR"]*2)
         self.assertEqual(result["status"], "NO_KEEP")
 
+    def test_direction_is_separate_from_inclusion(self):
+        self.row["results"][0].update(transfer_role="source", confidence="high")
+        self.row["results"][1].update(transfer_role="destination")
+        self.row["visible_frames"] = {"M1": [1, 3], "M2": [3, 5]}
+        old = self.fuse()
+        self.assertEqual([o["transfer_role"] for o in old["objects"]], ["endpoint", "endpoint"])
+        self.row["transfers"] = [dict(source_mask="M1", destination_mask="M2",
+                                      pickup=1, carrying=3, release=5)]
+        new = self.fuse()
+        self.assertEqual([o["transfer_role"] for o in new["objects"]], ["source", "destination"])
+        self.assertEqual(old["instance_ids"], new["instance_ids"])
+
     def test_support_and_false_positive(self):
         self.right["roles"] = ["support", "target"]
         self.row["inventory"] = plan(self.meta)[1]

@@ -1,4 +1,4 @@
-"""P6.2.4. Fuse verified identities with NB2 tracks without changing the 3D proxy."""
+"""P6.2.4.1. Fuse verified identities with NB2 tracks without changing the 3D proxy."""
 from __future__ import annotations
 
 from collections import Counter
@@ -10,7 +10,7 @@ from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 
-from .mask_verification import audits, plan
+from .mask_verification import audits, confirmed_transfers, plan
 from .semantics import save
 from .mask_repair import expected_hands, motion_pattern
 
@@ -81,16 +81,14 @@ def _evidence(track, obj, near, indices, target):
                 linked_to=track.get("linked_to"), linked_frames=track.get("linked_frames", 0))
 
 
-def _transfer_role(obj, answer):
-    declared = set(obj["roles"]) & {"source", "destination"}
-    seen = (answer or {}).get("transfer_role", "none")
-    if seen != "none" and answer["verdict"] == "match":
-        if declared and seen not in declared:
-            return "endpoint"  # direction is disputed
-        if declared or answer["confidence"] == "high":
-            return seen
-    if declared:
-        return next(iter(declared)) if len(declared) == 1 else "endpoint"
+def _transfer_role(obj, answer, directed=()):
+    if answer and answer["mask_id"] in directed:
+        return answer["transfer_role"]
+    if set(obj["roles"]) & {"source", "destination"}:
+        return "endpoint"
+    if (answer and answer["verdict"] == "match" and answer["confidence"] == "high"
+            and answer.get("transfer_role", "none") != "none"):
+        return "endpoint"
     return "none"
 
 
@@ -174,6 +172,9 @@ def _filter_overlap(tracks, masks, target):
 
 def fuse(meta, arrays, row, repair=None):
     answers, duplicates, inventory = _verified(meta, row)
+    events = confirmed_transfers(row.get("transfers", []), answers.values(),
+                                 row.get("visible_frames", {}), inventory)
+    directed = {e[k] for e in events for k in ("source_mask", "destination_mask")}
     plans = {p["id"]: p for p in meta["objects"]}
     indices, target = arrays["orig_frame_indices"], arrays["target_mask"].astype(bool)
     ids = meta["instance_ids"]
@@ -200,7 +201,7 @@ def fuse(meta, arrays, row, repair=None):
         obj_id = (answer or {}).get("object_id") or (key if key in inventory else None)
         obj = plans.get(obj_id)
         ev = _evidence(track, obj or track, near[i], indices, target)
-        ev["transfer_role"] = _transfer_role(obj, answer) if obj else "none"
+        ev["transfer_role"] = _transfer_role(obj, answer, directed) if obj else "none"
         if hands is not None:
             ev["relative_motion"] = motion_pattern(masks[i], hands, near[i], target)
             observed = {ev["relative_motion"][side] for side, count in ev["consistent_frames"].items()
@@ -238,8 +239,12 @@ def fuse(meta, arrays, row, repair=None):
                     transfer_role=t["evidence"]["transfer_role"],
                     consistent_frames=t["evidence"]["consistent_frames"]) for i, t in enumerate(kept)]
     final_ids = [o["id"] for o in objects]
+    for obj in objects:
+        # The raw role hypotheses remain in inventory. Export direction only
+        # through transfer_role to avoid conflicting annotations.
+        obj["roles"] = [r for r in obj["roles"] if r not in ("source", "destination")]
     missing = [k for k in inventory if k not in final_ids and plans[k]["status"] == "NO_BOX"]
-    report = dict(version="6.2.4", video=meta["video"], audit_sha256=row["audit_sha256"],
+    report = dict(version="6.2.4.1", transfers=events, video=meta["video"], audit_sha256=row["audit_sha256"],
                   semantic_result_id=meta["semantic_result_id"], verification_status=row["status"],
                   model=row.get("model"), width=meta["width"], height=meta["height"], fps=meta["fps"],
                   nb2_primary=meta["primary"], inventory=inventory, tracks=tracks, objects=objects,
@@ -286,7 +291,7 @@ def run(source, verification, out, repair=None):
             archive.writestr("inventory/"+stem+".npz", buffer.getvalue())
             reports.append(report)
         reports.extend(dict(video=k, status="ERROR", error="Missing NB2 audit") for k in pending)
-        summary = dict(version="6.2.4", counts=dict(Counter(r["status"] for r in reports)),
+        summary = dict(version="6.2.4.1", counts=dict(Counter(r["status"] for r in reports)),
                        repairs=dict(Counter(t["repair"]["status"] for r in reports
                                             for t in r.get("tracks", []) if "repair" in t)),
                        decisions=dict(Counter(t["decision"] for r in reports for t in r.get("tracks", []))),

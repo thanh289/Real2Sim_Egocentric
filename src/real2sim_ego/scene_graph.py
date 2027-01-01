@@ -54,7 +54,8 @@ with a generic visual name. Never substitute the parent or a nearby group for th
 If the item is too small for reliable anchors, give up to two search_points for its ID
 in different sharp TARGET frames at the suspected contact location (image pixels x,y).
 For slender tools include the visible working end and shaft as well as the handle.
-Judge direction by comparing the SAME source and destination before and after contact.
+Judge direction by following the SAME material through pickup, transport and release.
+Do not use the first tool position or the return path of an empty tool as the source.
 If the transfer is hidden, state that its direction is unknown. Do not infer a change
 in quantity from viewpoint or occlusion. Describe static supporting surfaces as context.
 Use rests_on from the supported item to the support, never stabilizes in that direction.

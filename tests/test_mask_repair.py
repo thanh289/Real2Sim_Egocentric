@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from real2sim_ego import multi_object, object_inventory
-from real2sim_ego.mask_repair import RepairEngine, motion_pattern
+from real2sim_ego.mask_repair import RepairEngine, boundary_evidence, compare, motion_pattern
 from real2sim_ego.mask_verification import plan
 
 
@@ -100,6 +100,43 @@ class RepairTest(unittest.TestCase):
             self.assertEqual(t["decision"], "REPAIR")
             self.assertEqual(len(payload["instance_masks_packed"]), 0)
 
+    def test_trim_attached_background_opposite_hand(self):
+        spill = self.new.copy()
+        spill[:, 12:21, 44:58] = True
+        t, payload = self.retry(spill)
+        self.assertEqual(t["decision"], "KEEP")
+        self.assertGreater(t["repair"]["attempts"][0]["visual"]["trimmed_pixels"], 0)
+        np.testing.assert_array_equal(payload["instance_masks_packed"][0], np.packbits(self.new, axis=-1))
+
+    def test_thin_crossing_requires_image_and_motion_evidence(self):
+        old = np.zeros_like(self.raw)
+        old[:, 30:33, 40:80] = True
+        new = old.copy()
+        new[:, 30:33, 20:40] = True
+        other = np.zeros_like(old)
+        other[:, 20:45, 10:40] = True
+        target = self.arr["target_mask"]
+        frames = np.repeat(new[..., None], 3, axis=-1).astype(np.uint8)*230
+        before = dict(matched_frames=2, temporal_iou=.4, area_jumps=0, visible_frames=7)
+        after = dict(before, matched_frames=6, matched_pairs=5, motion_agreement=.8,
+                     hand_overlap=0., reasons=[])
+        def evaluate(rgb, tool=True):
+            visual = boundary_evidence(rgb, old, new, target, other, tool)
+            return compare(old, new, before, after, target, other, visual)
+        self.assertEqual(evaluate(frames)["reasons"], [])
+        self.assertIn("overlaps_other_object", evaluate(frames, False)["reasons"])
+        self.assertIn("overlaps_other_object", evaluate(frames*0)["reasons"])
+        after["motion_agreement"] = .1
+        self.assertIn("weak_occlusion_evidence", evaluate(frames)["reasons"])
+
+    def test_blob_covering_other_object_remains_contamination(self):
+        old = self.raw
+        new = old.copy()
+        new[:, 26:38, 20:32] = True
+        frames = np.repeat(new[..., None], 3, axis=-1).astype(np.uint8)*230
+        metrics = boundary_evidence(frames, old, new, self.arr["target_mask"], new, True)
+        self.assertEqual(metrics["possible_occlusion_pixels"], 0)
+
     def test_spurious_contact_from_disconnected_patch(self):
         bad = self.raw.copy()
         bad[:, 29:35, 24:27] = True
@@ -132,7 +169,8 @@ class RepairTest(unittest.TestCase):
         self.verdict.update(transfer_role="destination", confidence="medium")
         report, _ = object_inventory.fuse(self.meta, self.arr, self.row)
         self.assertEqual(report["objects"][0]["interaction"], "transfer")
-        self.assertEqual(report["objects"][0]["transfer_role"], "destination")
+        self.assertEqual(report["objects"][0]["transfer_role"], "endpoint")
+        self.assertNotIn("destination", report["objects"][0]["roles"])
         self.track.update(roles=["container"])
         self.verdict.pop("transfer_role")
         self.row["inventory"] = plan(self.meta)[1]

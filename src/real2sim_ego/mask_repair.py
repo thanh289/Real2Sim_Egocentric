@@ -69,6 +69,95 @@ def _inside(mask):
     return list(cv2.minMaxLoc(distance)[3])
 
 
+def _gap(obj, hand):
+    """Closest visible object and hand pixels in this frame, in x/y order."""
+    if not obj.any() or not hand.any():
+        return None
+    distance = cv2.distanceTransform((~hand).astype(np.uint8), cv2.DIST_L2, 3)
+    gap = cv2.minMaxLoc(distance, mask=obj.astype(np.uint8))[0]
+    # A flat contact edge has many equally close points. Use a central
+    # observed pixel instead of whichever extremity comes first in scan order.
+    y, x = np.where(obj & (distance <= gap + .5))
+    mid = np.argmin((x-np.median(x))**2 + (y-np.median(y))**2)
+    edge = int(x[mid]), int(y[mid])
+    ys, xs = np.where(hand)
+    k = np.argmin((xs-edge[0])**2 + (ys-edge[1])**2)
+    return gap, edge, (int(xs[k]), int(ys[k]))
+
+
+def restrict_extension(old, raw, hands, expected):
+    """Keep SAM predictions only along plausible paths to an expected hand.
+
+    Never fill a missing pixel, erase a hole in the candidate or trim the
+    original region. Leave hand pixels for assess() to measure leakage.
+    """
+    clipped = raw.copy()
+    h, w = old.shape[1:]
+    valid = np.flatnonzero(expected.any(axis=1))
+    for t in range(len(old)):
+        if not (raw[t] & ~old[t]).any():
+            continue
+        allowed = np.zeros((h, w), np.uint8)
+        # For padding, continue following the nearest phase's hand. These
+        # frames still cannot contribute to any acceptance metric.
+        when = t
+        if not expected[t].any() and len(valid):
+            when = valid[np.argmin(abs(valid-t))]
+        for j in np.flatnonzero(expected[when]):
+            pair = _gap(old[t], hands[j][t])
+            if pair is None or pair[0] > .22*min(h, w):
+                continue
+            gap, edge, point = pair
+            _, _, bw, bh = cv2.boundingRect(old[t].astype(np.uint8))
+            radius = max(3, round(min(.065*min(h, w), max(.23*min(bw, bh), .30*gap))))
+            cv2.line(allowed, edge, point, 1, 2*radius)
+        clipped[t] &= old[t] | allowed.astype(bool) | hands[0][t] | hands[1][t]
+    return clipped
+
+
+def boundary_evidence(frames, old, candidate, target, others, tool):
+    """Estimate support from image edges and count plausible thin crossings.
+
+    This is a conservative 2D occlusion heuristic, not a depth ordering.
+    Count only new contours away from the old perimeter. Large blobs over
+    another instance never qualify simply because its outline is sharp.
+    """
+    supported = boundary = crossings = 0
+    kernel = np.ones((3, 3), np.uint8)
+    for t in np.flatnonzero(target):
+        added = candidate[t] & ~old[t]
+        if not added.any():
+            continue
+        x, y, w, h = cv2.boundingRect(added.astype(np.uint8))
+        roi = np.s_[max(0, y-5):y+h+5, max(0, x-5):x+w+5]
+        mask = candidate[t][roi].astype(np.uint8)
+        orig = old[t][roi].astype(np.uint8)
+        gray = cv2.cvtColor(frames[t][roi], cv2.COLOR_RGB2GRAY)
+        edges = cv2.dilate(cv2.Canny(gray, 35, 100), kernel).astype(bool)
+        outline = (mask > cv2.erode(mask, kernel)) & (cv2.dilate(orig, kernel) == 0)
+        supported += int((outline & edges).sum())
+        boundary += int(outline.sum())
+        if not tool:
+            continue
+        # Require an elongated addition, not just an elongated original tool.
+        overlap = added[roi] & others[t][roi]
+        if not overlap.any():
+            continue
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(added[roi].astype(np.uint8))
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] < 8:
+                continue
+            part = labels == i
+            short, long = sorted(cv2.minAreaRect(cv2.findNonZero(part.astype(np.uint8)))[1])
+            if long < 4*max(1, short) or short > .035*min(added.shape):
+                continue
+            border = outline & part
+            if border.sum() >= 6 and (border & edges).sum() >= .55*border.sum():
+                crossings += int((part & overlap).sum())
+    return dict(edge_support=round(supported/max(1, boundary), 4),
+                boundary_pixels=boundary, possible_occlusion_pixels=crossings)
+
+
 def prompts_for(mask, hands, expected, limit):
     """Expand toward the expected hand only. Do not draw a synthetic connector."""
     _, h, w = mask.shape
@@ -80,13 +169,9 @@ def prompts_for(mask, hands, expected, limit):
             obj, hand = mask[t], hands[j][t]
             if obj.sum() < 6 or hand.sum() < 6:
                 continue
-            distance = cv2.distanceTransform((~hand).astype(np.uint8), cv2.DIST_L2, 3)
-            gap, _, edge, _ = cv2.minMaxLoc(distance, mask=obj.astype(np.uint8))
+            gap, edge, (xh, yh) = _gap(obj, hand)
             if gap > .22*min(h, w):
                 continue
-            ys, xs = np.where(hand)
-            k = np.argmin((xs-edge[0])**2 + (ys-edge[1])**2)
-            xh, yh = int(xs[k]), int(ys[k])
             x, y, bw, bh = cv2.boundingRect(obj.astype(np.uint8))
             margin = max(3, round(.12*max(bw, bh)))
             box = [max(0, min(x, xh)-margin), max(0, min(y, yh)-margin),
@@ -128,7 +213,7 @@ def _attached_fraction(old, candidate, target):
     return attached / max(1, total)
 
 
-def compare(old, candidate, before, after, target, others):
+def compare(old, candidate, before, after, target, others, visual=None):
     """Require measurable improvement, original identity and bounded growth."""
     def count(x):
         return int(np.count_nonzero(x[target]))
@@ -138,15 +223,21 @@ def compare(old, candidate, before, after, target, others):
     growth = count(candidate)/base
     added = candidate & ~old
     added_count = count(added)
-    contamination = count(added & others)/max(1, added_count)
+    overlap = count(added & others)
+    contamination = overlap/max(1, added_count)
+    crossings = (visual or {}).get("possible_occlusion_pixels", 0)
+    unexplained = max(0, overlap-crossings)/max(1, added_count)
     attached = _attached_fraction(old, candidate, target)
     gain = after["matched_frames"] - before["matched_frames"]
     temporal_gain = after["temporal_iou"] - before["temporal_iou"]
     limits = []
     if retention < .80 or not .85 <= growth <= 1.7:
         limits.append("identity_or_size_change")
-    if contamination > .25:
+    if unexplained > .25:
         limits.append("overlaps_other_object")
+    if crossings and contamination > .25 and (after["motion_agreement"] < .55
+                                              or after["matched_pairs"] < 2):
+        limits.append("weak_occlusion_evidence")
     if attached < .7:
         limits.append("disconnected_extension")
     if after["hand_overlap"] > .2 or after["reasons"] or after["area_jumps"] > before["area_jumps"]:
@@ -160,7 +251,8 @@ def compare(old, candidate, before, after, target, others):
     if added_count < max(6, base*.005):
         limits.append("negligible_extension")
     return dict(retention=round(retention, 4), area_ratio=round(growth, 4),
-                added_overlap=round(contamination, 4), attached=round(attached, 4), contact_gain=gain,
+                added_overlap=round(contamination, 4), unexplained_overlap=round(unexplained, 4),
+                attached=round(attached, 4), contact_gain=gain,
                 temporal_gain=round(temporal_gain, 4), reasons=limits)
 
 
@@ -209,7 +301,9 @@ class RepairEngine:
             old = np.unpackbits(masks[i], axis=-1, count=meta["width"]).astype(bool)
             seeds = prompts_for(old, hands, expected, self.attempts)
             if seeds:
+                obj = next(o for o in meta["objects"] if o["id"] == track["object_id"])
                 queue.append(dict(id=track["source_id"], expected=windows, prompts=seeds,
+                                  tool="tool" in obj["roles"],
                                   track=track, old=old))
         if not queue:
             return
@@ -244,9 +338,18 @@ class RepairEngine:
                     track = plan["track"]
                     log = track["repair"]
                     old = plan["old"]
-                    candidate, proximity, stats = assess(raw, hands, plan, seed, target, indices)
-                    comparison = compare(old, candidate, track["evidence"], stats, target, occupied)
-                    attempt = dict(prompt=seed, metrics=stats, comparison=comparison)
+                    proposal = raw
+                    if log["trigger"] == "check_contact_gap" or track["evidence"]["matched_frames"] < 2:
+                        expected = expected_hands(plan["expected"], indices, target)
+                        proposal = restrict_extension(old, raw, hands, expected)
+                    candidate, proximity, stats = assess(proposal, hands, plan, seed, target, indices)
+                    visual = boundary_evidence(frames, old, candidate, target, occupied, plan["tool"])
+                    trimmed = int((raw & ~proposal)[target].sum())
+                    visual["trimmed_pixels"] = trimmed
+                    comparison = compare(old, candidate, track["evidence"], stats, target, occupied, visual)
+                    if trimmed > int(old[target].sum()):
+                        comparison["reasons"].append("excessive_background_growth")
+                    attempt = dict(prompt=seed, metrics=stats, comparison=comparison, visual=visual)
                     log["attempts"].append(attempt)
                     ok = not comparison["reasons"]
                     if self.diagnostics is not None:
@@ -255,7 +358,7 @@ class RepairEngine:
                                                                seed, indices, target, ok))
                         attempt["preview"] = name
                     if ok:
-                        rank = (comparison["contact_gain"], comparison["temporal_gain"],
+                        rank = (comparison["contact_gain"], visual["edge_support"], comparison["temporal_gain"],
                                 comparison["retention"])
                         if "best" not in plan or rank > plan["best"][0]:
                             plan["best"] = (rank, candidate, proximity, stats, seed["t"])

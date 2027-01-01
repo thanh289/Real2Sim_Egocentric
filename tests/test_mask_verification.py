@@ -32,7 +32,7 @@ class Verification(unittest.TestCase):
         self.assertEqual(list(self.inventory), ["o7"])
 
     def check_rows(self, *rows):
-        return mv.decide(dict(results=list(rows)), self.meta, self.candidates,
+        return mv.decide(dict(results=list(rows), transfers=[]), self.meta, self.candidates,
                          self.inventory, {k: [2] for k in self.candidates})
 
     def test_conservative(self):
@@ -59,6 +59,22 @@ class Verification(unittest.TestCase):
         packed[1, 8:] = 1
         target = np.array([False] + [True]*8 + [False])
         self.assertEqual(mv.sample(packed, target, 2), [4, 8])
+
+    def test_transfer_requires_ordered_visible_evidence(self):
+        rows = [answer("M1", "o7", transfer_role="source"),
+                answer("M2", "o8", transfer_role="destination")]
+        shown = {"M1": [2, 4], "M2": [2, 8]}
+        inventory = {"o7": {"roles": ["container"]}, "o8": {"roles": ["container"]}}
+        event = dict(source_mask="M1", destination_mask="M2", pickup=2, carrying=4, release=8)
+        def events(**changes):
+            return mv.confirmed_transfers([dict(event, **changes)], rows, shown, inventory)
+        self.assertEqual(events(), [event])
+        self.assertFalse(events(release=2))
+        self.assertFalse(events(carrying=5))
+        self.assertFalse(events(source_mask="M2"))
+        self.assertFalse(events(destination_mask="M3"))
+        inventory["o7"]["roles"].append("destination")
+        self.assertFalse(events())
 
     def test_redundancy_needs_sustained_overlap_and_supported_reference(self):
         packed = np.full((2, 6, 1, 1), 255, dtype=np.uint8)
@@ -114,7 +130,7 @@ class Verification(unittest.TestCase):
             client.messages.create.return_value = Mock(
                 stop_reason="end_turn", content=[
                     SimpleNamespace(type="other"),
-                    SimpleNamespace(type="text", text='{"results":'),
+                    SimpleNamespace(type="text", text='{"transfers":[], "results":'),
                     SimpleNamespace(type="text", text=json.dumps([answer()])+"}")],
                 usage=Mock(input_tokens=10, output_tokens=20))
             for source in [root/"input.zip", audit]:
