@@ -59,6 +59,24 @@ def camera_path(frames, hands, geom, table_poses=None):
                     error = np.median(np.linalg.norm(pixels-uv[idx],axis=1))
                     if (error < 3.5 and np.linalg.norm(center-poses[key,:3,3]) < .22 and
                             np.trace(R.T @ poses[t-1,:3,:3]) > 2.75):
+                        # NB2c only: check metric consistency against existing static
+                        # landmarks before adding any new points from this view.
+                        if "depth_scale" in geom:
+                            xx, yy = np.rint(uv[idx]).astype(int).T
+                            measured = depth[t,yy,xx].astype(np.float64)
+                            use = allowed[yy,xx] & (pred[:,2] > .15)
+                            if use.sum() < 8:
+                                uv, xyz = saved
+                                continue
+                            ratio = pred[use,2] / measured[use]
+                            scale = np.median(ratio)
+                            residual = np.median(np.abs(ratio / scale - 1.))
+                            if not (.8 <= scale <= 1.25 and residual < .08):
+                                uv, xyz = saved
+                                continue
+                            depth[t] *= scale
+                            geom["depth_scale"][t] = scale
+                            geom["depth_residual"][t] = residual
                         poses[t,:3,:3], poses[t,:3,3] = R, center
                         ratios[t] = len(idx)/len(uv)
                         errors[t] = error

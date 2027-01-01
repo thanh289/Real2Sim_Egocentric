@@ -1,6 +1,31 @@
 # Real2Sim_Egocentric (Human Video $\rightarrow$ MuJoCo)
 
-Minimal-agent, high-throughput **Real2Sim** pipeline tailored for **egocentric RGB human manipulation videos**. Instead of spending hours per clip reconstructing an entire room via iterative VLM/coding agents, this repository reconstructs **only the tabletop plane (`z = 0`), the two interacting human hands (4D MANO), and the active touched object** as clean, collision-stable **MuJoCo (MJCF `.xml`)** simulation scenes.
+Real2Sim for egocentric RGB manipulation videos. NB2c reconstructs multi-object point clouds in an estimated metric camera frame. The existing NB3–NB4 simulation path still uses the single-object tabletop output from NB2.
+
+## P6.3.1 and P6.3.2 · Scene geometry and object clouds
+
+Run [NB2c](notebooks/nb2c_scene_clouds.ipynb) after NB2b on a private Kaggle notebook with Internet and one or two T4s. No API key is needed. Use the same NB0 `target_clips/`, NB2 `stage2/audit/*.npz` or `stage2_diagnostics.zip`, and NB2b `object_inventory.zip` or its extracted directory. Keep the original audit intact. The inventory binds masks to the audit via SHA-256. Diagnostics JPEGs or a report alone cannot replace those inputs.
+
+For a completed batch, run NB2c directly. The full NB2 stage2 directory enables reuse of matching depth maps and intrinsics. NB2c ignores the legacy table coordinates, runs MoGe-2 once per missing depth frame and optionally caches new depth. For future batches that only need NB2c, set `MASKS_ONLY=True` in NB2 with a fresh output folder to skip all legacy geometry. Keep the default False when NB3 will be run.
+
+The anchor is a TARGET frame selected for object visibility and background features. Each object's best frame may differ. Forward and reverse background feature tracking, PnP RANSAC and static landmark depth checks estimate camera motion relative to the anchor. Failed poses are NaN. A background plane is reported only as a bounded candidate when nearby objects provide repeated geometric support. It never establishes gravity or shifts the coordinate origin.
+
+Rigid tracks attempt forward/backward optical flow, Kabsch RANSAC and trimmed point-to-point ICP using SciPy cKDTree. Registration requires spatially distributed inliers, surface overlap and silhouette consistency. Nonrigid objects and failed alignments retain individual observations. No hidden surfaces, closed meshes, collision shapes or full 6DoF trajectories are inferred here.
+
+### Output contract
+
+`scene_report.json` indexes the run. `scene_diagnostics.zip` includes this report and quick views. Each successful clip has a `scene3d/<stem>.npz` readable with `load_stage_npz`. Optional PLY bundles contain the anchor snapshot and object-local surfaces. All XYZ values use metres estimated from monocular depth. The world axes at the anchor follow OpenCV, with X right, Y down and Z forward.
+
+| Field | Meaning |
+|---|---|
+| `scene_xyz`, `scene_rgb`, `scene_labels` | Simultaneous anchor snapshot. Label -1 is background. Other labels index `instance_ids`. Ambiguous overlap pixels are excluded. |
+| `orig_frame_indices`, `target_mask`, `intrinsics_px`, `T_world_from_cam`, `camera_valid` | Original video timeline, shared intrinsics, camera-to-world transforms and pose validity. `depth_scale` is the correction applied to input depth. |
+| `samples_cam`, `samples_rgb`, `sample_counts` | Per-object, per-frame observations. Take the first `sample_counts[i,t]` rows. Up to 512 samples per observation, including unlocalized views. |
+| `xyz_local`, `rgb`, `offsets` | Slice `offsets[i]:offsets[i+1]` for object i. The origin is its reference surface median. Axes follow world or the isolated camera. |
+| `T_world_from_local`, `T_ref_world_from_world` | Object reference placement and sparse transforms aligning accepted frames into the object's reference instant. Different reference instants must not be treated as simultaneous. |
+| `observed_centers_world`, `view_scores` | Visible-surface medians for localized views and relative reference selection scores. Centers are not centers of mass. |
+
+WORLD indicates a localized object, CAMERA_ONLY an isolated observation and NO_DEPTH insufficient samples. A clip may be PARTIAL even when it has usable objects. NO_KEEP preserves the upstream empty selection. Quality labels and geometric thresholds are provisional. Inspect the anchor, trusted frame fraction, observed spans, registration errors and depth scale range. Use the current report to select outputs, especially after changing the clip limit.
 
 ## P6.1 · Optional scene analysis before GPU inference
 

@@ -166,6 +166,16 @@ class MultiTest(unittest.TestCase):
                 self.assertTrue((out/"audit/trial.npz").exists())
                 stage.main()
                 self.assertEqual(json.loads((out/"stage2_report.json").read_text())["counts"], {"RESUMED":1})
+                masks_only = root/"segmentation"
+                with patch.object(sys, "argv", argv+["--out_dir",str(masks_only),"--masks_only"]), \
+                        patch.object(stage, "load_moge2_model") as load_depth:
+                    stage.main()
+                    self.assertTrue((masks_only/"audit/trial.npz").exists())
+                    self.assertFalse((masks_only/"trial.npz").exists())
+                    stage.main()
+                    self.assertEqual(json.loads((masks_only/"stage2_report.json").read_text())["counts"],
+                                     {"RESUMED":1})
+                    load_depth.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -382,7 +382,11 @@ def main() -> None:
     parser.add_argument("--num_shards", type=int, default=1)
     parser.add_argument("--shard_id", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--masks_only", action="store_true",
+                        help="Produce semantic audits only. Defer all depth to NB2c.")
     args = parser.parse_args()
+    if args.masks_only and not args.semantics:
+        parser.error("--masks_only requires --semantics")
 
     cfg = load_config(args.config)
     videos = list_videos(args.video_dir, num_shards=args.num_shards, shard_id=args.shard_id)
@@ -402,6 +406,8 @@ def main() -> None:
     inputs = dict(mode="6.2.1" if scenes else "baseline", stage1=str(Path(args.stage1_dir).resolve()),
                   videos=[str(v.resolve()) for v in videos], config=str(cfg),
                   results=[scenes.index.get(v.name, {}).get("result_id") for v in videos] if scenes else [])
+    if args.masks_only:
+        inputs["mode"] = "audit_only"
     if marker.exists():
         if json.loads(marker.read_text(encoding="utf8")) != inputs:
             raise ValueError("Stage 2 inputs changed. Choose a fresh OUT_DIR.")
@@ -410,6 +416,14 @@ def main() -> None:
     marker.write_text(json.dumps(inputs), encoding="utf8")
 
     def process(vid, row):
+        if args.masks_only and not args.overwrite:
+            previous = audit/(vid.stem+".npz")
+            if previous.is_file() and all((audit/(vid.stem+ext)).exists() for ext in (".jpg",".json")):
+                with np.load(previous, allow_pickle=False) as saved:
+                    info = json.loads(str(saved["__meta_json__"].item()))
+                if info["semantic_result_id"] == scenes.index.get(vid.name, {}).get("result_id"):
+                    row.update(status="RESUMED", supported=info["supported"], primary=info["primary"])
+                    return
         s1_path = Path(args.stage1_dir) / f"{vid.stem}.npz"
         out_npz = out_root / f"{vid.stem}.npz"
         for required in (s1_path,):
@@ -481,6 +495,7 @@ def main() -> None:
                 else:
                     extra, report = multi.evaluate(plans, (), hands, target, indices)
                 report.update(hand_tracking=hand_report, video=vid.name, semantic_result_id=data["result_id"], action=data["scene"]["action"],
+                              support_hint=data["scene"].get("support","uncertain"),
                               height=H, width=W, fps=eff_fps)
                 row.update(semantic_primary=report["semantic_primary"], primary=report["primary"], supported=report["supported"],
                            tracked=len(report["instance_ids"]))
@@ -493,7 +508,7 @@ def main() -> None:
                 report["preview"] = multi.audit_video(audit/(vid.stem+".mp4"), frames_rgb, hands,
                                                        extra, report, eff_fps)
                 (audit/(vid.stem+".json")).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
-                if not report["primary"]:
+                if args.masks_only or not report["primary"]:
                     row["status"] = "MASKS_ONLY" if report["supported"] else "NO_SUPPORTED_TRACK"
                     return
                 obj_masks = multi.unpack(extra, report, report["primary"], W)
