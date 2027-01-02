@@ -280,6 +280,7 @@ def finish(out, inventory_path, shards=1, limit=None, export_ply=True):
     results.sort(key=lambda r:r["video"])
     objects = [o for r in results for o in r.get("objects",[])]
     summary = dict(version=VERSION,
+                   identity_filtered_count=sum(bool(o["identity"]["excluded_frames"]) for o in objects),
                    grade_counts=dict(Counter(o["geometry_grade"] for o in objects)),
                    support_only_count=sum(bool(r.get("support_only")) for r in results),
                    quality_counts=dict(Counter(o["quality"] for o in objects)),

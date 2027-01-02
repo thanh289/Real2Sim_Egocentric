@@ -45,6 +45,10 @@ def preview(frame, masks, data, meta, comparisons=None):
                    f"Support candidates  {len(meta['support_planes'])}", (620,30))
     left = frame.copy()
     for i, m in enumerate(masks[:,anchor]):
+        if not meta["objects"][i]["in_snapshot"]:
+            continue
+        if not meta["objects"][i]["in_snapshot"]:
+            continue
         contours = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
         cv2.drawContours(left, contours, -1, PALETTE[i%len(PALETTE)], 2)
     h, w = left.shape[:2]
@@ -81,6 +85,10 @@ def preview(frame, masks, data, meta, comparisons=None):
         _label(canvas, f"Coverage {surface['coverage']:.0%}   Largest {surface['largest_fraction']:.0%}{plane}",
                (22,y+138), size=.47)
         notes = (["off anchor"] if not obj["in_snapshot"] else []) + obj["quality_flags"]
+        if obj["identity"]["excluded_frames"]:
+            notes.append(f"filtered {len(obj['identity']['excluded_frames'])} frames")
+        if obj["identity"]["excluded_frames"]:
+            notes.append(f"filtered {len(obj['identity']['excluded_frames'])} frames")
         _label(canvas, (", ".join(notes) or obj["fusion"]["decision"])[:52], (22,y+162), color, .46)
         a, b = data["offsets"][i:i+2]
         xyz, rgb = data["xyz_local"][a:b], data["rgb"][a:b]

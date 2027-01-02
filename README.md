@@ -1,8 +1,23 @@
 # Real2Sim_Egocentric (Human Video $\rightarrow$ MuJoCo)
 
-Real2Sim for egocentric RGB manipulation videos. NB2c reconstructs multi-object point clouds in an estimated metric camera frame. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c. NB3–NB4 still require the legacy single-object tabletop geometry.
+Real2Sim for egocentric RGB manipulation videos. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c → NB2d. NB3–NB4 still require the legacy single-object tabletop geometry.
 
-## P6.3.5 · Scene geometry and object clouds
+## P6.4.1–2 · Local visual meshes and proxies
+
+Run [NB2d](notebooks/nb2d_scene_assets.ipynb) on Kaggle CPU with Internet. Attach the NB2c 6.3.6 output containing both `scene_report.json` and `scene3d/*.npz`. Set `SCENE_IN` to their common parent if auto-discovery finds multiple runs. Earlier NPZs lack the reference silhouette. Reuse NB2b and rerun NB2c with the previous depth cache when upgrading. There is no new checkpoint or API call.
+
+NB2d checks the scene key and instance order, projects the local cloud into its own reference camera and triangulates the visible surface. It filters edges using metric and image distance, the observed mask and component membership. Routing depends on measured geometry, physical type and confidence.
+
+| Output | Interpretation |
+|---|---|
+| `rigid_shell` | A connected measured patch with an estimated thin back along camera rays and side walls at its boundaries. Keeps visible cavities and holes. Requires a consistently oriented, closed positive-volume result with sufficient coverage. |
+| `surface_proxy` | Open observed triangles, possibly in separate pieces. Includes deformable objects at one instant and rigid objects that fail shell checks. |
+| `primitive_proxy` | Separate oriented boxes or cylinders for substantial components of under-sampled rigid objects. |
+| `skipped` / `error` | No supported placement or geometry, or a processing error. Inspect `reasons` and `quality_flags`. |
+
+Keep `asset_report.json` and the indexed `assets/<stem>.zip` bundles. Each bundle contains a manifest and vertex-colored `local_<index>.ply` files in metres. Each local frame uses the original NB2c origin and axes, with `T_world_from_local` valid at that object's `ref_frame`. The objects can come from different instants. A shell stores front vertices first and the synthetic back second. `cloud_coverage` measures the fraction of observed points near the largest triangulated patch. `EXPORTED` counts proxy outputs as successful files even for partial scenes. Use `asset_diagnostics.zip` for report and previews. These visual assets do not infer hidden shape, separate container contents, simulate cloth or define physics collision geometry.
+
+## P6.3.6 · Scene geometry and object clouds
 
 Run [NB2c](notebooks/nb2c_scene_clouds.ipynb) after NB2b on a private Kaggle notebook with Internet and one or two T4s. No API key is needed. Use the same NB0 `target_clips/`, NB2 `stage2/audit/*.npz` or `stage2_diagnostics.zip`, and NB2b `object_inventory.zip` or its extracted directory. Keep the original audit intact. The inventory binds masks to the audit via SHA-256. Diagnostics JPEGs or a report alone cannot replace those inputs.
 
@@ -14,7 +29,9 @@ To rerun a batch on Kaggle, set `DEPTH_CACHE_IN` to the previous NB2c `depth_cac
 
 Rigid tracks choose views by quality, sightline, motion and temporal diversity. They attempt forward/backward optical flow (including bounded intermediate retries), Kabsch RANSAC and trimmed point-to-point ICP using SciPy cKDTree. Registration requires spatially distributed inliers, surface overlap and silhouette consistency. The local cloud filters isolated points by neighborhood density and inconsistent samples by distance and projected depth. NB2c compares silhouette coverage, fragmentation and depth scatter to the reference. When two or more additional views qualify it also tests held-out surface distances. A redundant or regressive result falls back to the reference. Nonrigid objects and failed alignments retain individual observations. No hidden surfaces, closed meshes, collision shapes or full 6DoF trajectories are inferred here.
 
-Reference selection considers occlusion, mask fragmentation, clipping, visible projected length after depth correction and stability in adjacent frames. For a rigid object, NB2c compares a fused proposal to the reference using up to four held-out observations. Symmetric truncated nearest-neighbor distances measure agreement, not true 3D accuracy. Consistent gains can relax the depth tolerance within a bounded range. Silhouette and fragmentation checks still apply. On failure, NB2c removes the riskiest observation and tests up to four frame subsets in total. Inspect `fusion.attempts` and the side-by-side images at equal scale. No new model or API calls are required for these checks.
+NB2c checks for abrupt appearance changes accompanied by a spatial or size jump. It favors the segment containing the verified NB2b evidence frame. When that anchor is unavailable, it prefers sustained observations and marks the identity uncertain. This heuristic can miss similar-looking objects or react to an abrupt turn. Inspect `identity.excluded_frames` in original frame numbers. The NB2b inventory and interaction support decisions are unchanged.
+
+Reference selection considers occlusion, mask fragmentation, clipping, visible projected length after depth correction and stability in adjacent frames. For split rigid surfaces, NB2c can try up to four similarly scored references. A substantial second component blocks mesh promotion even when one component dominates. For a rigid object, NB2c compares a fused proposal to the reference using up to four held-out observations. Symmetric truncated nearest-neighbor distances measure agreement between observations. Consistent gains can relax the depth tolerance within a bounded range. Silhouette and fragmentation checks still apply. On failure, NB2c removes the riskiest observation and tests up to four frame subsets in total. Inspect `fusion.attempts` and the side-by-side images at equal scale. No new model or API calls are required for these checks.
 
 `geometry_grade` recommends a route for each object. `mesh_candidate` allows a rigid mesh attempt, `proxy_only` keeps a partial or nonrigid surface, and `insufficient` indicates unreliable geometry or placement. This stage only produces point clouds. A support-only inventory with usable depth receives PARTIAL.
 
@@ -29,6 +46,7 @@ Reference selection considers occlusion, mask fragmentation, clipping, visible p
 | `camera_suspect`, `fusion_valid`, `background_residual`, `camera_jitter_m`, `camera_jitter_deg` | Neighboring background depth disagreement and camera midpoint deviations. Spikes alone do not invalidate a pose. Use fusion_valid on TARGET frames for alignment and support. |
 | `samples_cam`, `samples_rgb`, `sample_counts` | Per-object, per-frame observations. Take the first `sample_counts[i,t]` rows. Up to 512 samples per observation, including unlocalized views. |
 | `xyz_local`, `rgb`, `offsets` | Slice `offsets[i]:offsets[i+1]` for object i. The origin is its reference surface median. Axes follow world or the isolated camera. |
+| `ref_masks_packed` | Cleaned depth-valid silhouette per object at its own reference instant. Unpack using `np.unpackbits(..., axis=-1, count=meta["width"])`. |
 | `T_world_from_local`, `T_ref_world_from_world` | Object reference placement and sparse transforms aligning accepted frames into the object's reference instant. Different reference instants must not be treated as simultaneous. |
 | `observed_centers_world`, `view_scores` | Visible-surface medians for localized views and relative reference selection scores. Centers are not centers of mass. |
 
@@ -112,6 +130,7 @@ NB3–NB4 below belong to the legacy simulation workflow. Their input is the ori
 | **2** | `nb2_stage2_sam2.ipynb` | SAM 2.1 | Track hands and objects in 2D. | — |
 | **2b** | `nb2b_verify_masks.ipynb` | VLM and optional SAM 2 repair | Verify identities and export the inventory. | — |
 | **2c** | `nb2c_scene_clouds.ipynb` | MoGe-2, PnP and ICP | Estimate scene geometry and multi-object point clouds. | — |
+| **2d** | `nb2d_scene_assets.ipynb` | SciPy and trimesh | Export object-local colored meshes and proxies. | CPU |
 | **3** | `nb3_stage3_hawor.ipynb` | `HaWoR` (primary 4D) / `WiLoR` (fallback) | Track smooth 4D left/right MANO hands (with motion infilling) & align to `MoGe-2`'s `z = 0` table frame. | ~10–14 GB |
 | **4** | `nb4_stage4_5_track_mujoco.ipynb` | `2.5D Extrude / Box / CoACD` + `SpaTrackerV2` + `Kabsch` + `PyTorch Opt` | Build watertight asset (`>= 8mm` collision thickness for thin parts), solve 6DoF trajectory, and eliminate table/object penetration. | ~6–8 GB |
 | **5** | `nb4_stage4_5_track_mujoco.ipynb` | `Auto-Filter` + `MJCF Generator` + `MuJoCo EGL` | Reject noisy edge-case reconstructions, export `scene.xml` + `trajectory.npz`, and render headless `preview.mp4`. | ~1 GB |
@@ -133,6 +152,7 @@ Real2Sim_Egocentric/
 │       ├── stage1_egohos.py              # Stage 1 CLI
 │       ├── stage2_sam2.py                # NB2 mask tracking
 │       ├── stage2c_clouds.py             # NB2c depth and point clouds
+│       ├── stage2d_assets.py             # NB2d local meshes and proxies
 │       ├── stage2_sam2_moge.py           # Legacy tabletop CLI for NB3
 │       ├── stage3_hand_4d.py             # Stage 3 CLI (HaWoR & WiLoR backends)
 │       ├── stage4_asset_track_opt.py     # Stage 4 CLI (Asset + 6DoF + PyTorch Contact Opt)
@@ -166,5 +186,6 @@ python -m real2sim_ego.stages.stage5_mujoco_export --view_scene outputs/smoke_mu
 2. Start with NB0. Use the same target clips for NB0b and NB1. Attach both outputs and the NB0 dataset to NB2.
 3. Give NB2b the original NB2 audit and NB0 clips. Keep `object_inventory.zip` for NB2c.
 4. Attach those same clips and audit plus the inventory to NB2c. Keep `scene3d/` and `scene_report.json`.
+5. Attach both NB2c outputs to NB2d. Keep `assets/` and `asset_report.json`.
 
 For the legacy NB3–NB4 workflow, use existing single-object geometry or install MoGe separately alongside SAM 2 and run `python -m real2sim_ego.stages.stage2_sam2_moge --help` for the standalone CLI. Use a separate output directory. NB3 also needs a private MANO dataset.

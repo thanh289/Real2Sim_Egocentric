@@ -1,16 +1,17 @@
-"""P6.3.5. Shared camera frame and per-instance observed surfaces."""
+"""P6.3.6. Shared camera frame and per-instance observed surfaces."""
 from __future__ import annotations
 
 import cv2
 import numpy as np
 
 from .utils.cloud_registration import keyframes, pixel_subset, register
-from .utils.cloud_quality import assess, fuse
+from .utils.cloud_quality import assess, component_labels, fuse
+from .utils.track_identity import screen_track
 from .utils.scene_checks import check_camera, support_candidates
 from .utils.ego_motion import camera_path, lift
 from .utils.geometry3d import transform_points
 
-VERSION = "6.3.5"
+VERSION = "6.3.6"
 
 
 def camera_geometry(frames, blocked, depth, valid, K, anchor):
@@ -114,6 +115,8 @@ def _reference_scores(scores, attributes, objects, geom):
             attributes[i,t,3:] = [completeness,consistency]
             weight = .5 if rigid else .15
             scores[i,t] *= (1-weight*(1-completeness))*(1-.35*(1-consistency))
+            if rigid and attributes[i,t,2] < .90:
+                scores[i,t] *= .62
     return scores / np.maximum(1e-6, scores.max(axis=1,keepdims=True))
 
 
@@ -127,6 +130,29 @@ def _view(t, mask, frames, depth, valid, geometry):
     xyz = lift(np.column_stack((x, y)), depth[t], K, pose)
     return dict(t=int(t), gray=cv2.cvtColor(frames[t], cv2.COLOR_RGB2GRAY),
                 points=xyz, rgb=frames[t,y,x], mask=clean, target_mask=mask, depth=depth[t], pose=pose, K=K)
+
+
+def _reference(eligible, scores, attributes, rigid, track, frames, depth, valid, geom):
+    """Retry split surfaces without replacing a large partial view by a tiny crop."""
+    ranked = eligible[np.argsort(-scores[eligible], kind="stable")]
+    best = None
+    attempts = []
+    for t in ranked[:4]:
+        if scores[t] < .60*scores[ranked[0]]:
+            break
+        view = _view(t,track[t],frames,depth,valid,geom)
+        size = float(np.clip(np.median(depth[t][view["mask"]])/view["K"][0,0]*1.5, .001, .008))
+        mass = np.bincount(component_labels(view["points"],size))/len(view["points"])
+        split = (mass>=.05).sum()>=2 or mass.max()<.90 or attributes[t,2]<.90
+        attempts.append(dict(index=int(t), largest_fraction=float(mass.max()), split=bool(split)))
+        if best is None:
+            best = view, size
+        if not rigid:
+            break
+        if not split and attributes[t,0]>=.72*attributes[ranked[0],0]:
+            best = view, size
+            break
+    return best[0], best[1], attempts
 
 
 def _align(view, ref, track, frames, valid, depth, usable, indices):
@@ -163,6 +189,16 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
     # Pixels claimed by two instances have ambiguous depth ownership.
     masks = masks & (masks.sum(axis=0, dtype=np.uint16) == 1)
     scores, attributes = _scores(masks, depth, valid, target, excluded, intrinsics)
+    evidence = {t["source_id"]:v.get("evidence_frame") for t in meta.get("tracks",[])
+                if t.get("decision")=="KEEP" and (v:=t.get("verification"))
+                and v.get("verdict")=="match" and v.get("confidence") in ("medium","high")}
+    identities = []
+    for i, obj in enumerate(objects):
+        keep, identity = screen_track(frames, masks[i], scores[i], attributes[i], indices,
+                                      evidence.get(obj.get("source_id")))
+        identities.append(identity)
+        scores[i,~keep] = 0.
+        masks[i,~keep] = False
     coverage = (scores > 0).sum(axis=0)
     background = (valid & ~blocked).mean(axis=(1, 2))
     texture = np.zeros(n)
@@ -186,6 +222,7 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
     sample_rgb = np.zeros(samples.shape, np.uint8)
     sample_counts = np.zeros((len(objects), n), np.uint16)
     refs = np.full((len(objects), 4, 4), np.nan, np.float32)
+    ref_masks = np.zeros((len(objects), h, (w+7)//8), np.uint8)
     align = np.full((len(objects), n, 4, 4), np.nan, np.float32)
     cloud, colors, offsets = [], [], [0]
     summaries = []
@@ -200,7 +237,7 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
         labels.append(np.full(len(x), label, np.int32))
     append_scene(valid[anchor] & ~blocked[anchor], -1, 25000)
     for i, (obj, track) in enumerate(zip(objects, masks)):
-        entry = dict(obj, status="NO_DEPTH", registrations=[], fused_views=0,
+        entry = dict(obj, status="NO_DEPTH", registrations=[], fused_views=0, identity=identities[i],
                      geometry_grade="insufficient", quality="limited", quality_flags=["no_depth"])
         summaries.append(entry)
         if scores[i,anchor] > 0:
@@ -213,11 +250,14 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
         registered = np.flatnonzero((scores[i] > 0) & trusted)
         candidates = registered[usable[registered]]
         eligible = candidates if len(candidates) else registered if len(registered) else visible
-        ref_t = int(eligible[scores[i,eligible].argmax()])
+        ref, size, attempts = _reference(eligible, scores[i], attributes[i],
+                                         obj["physical_type"]=="rigid", track, frames, depth, valid, geom)
+        ref_t = ref["t"]
+        ref_masks[i] = np.packbits(ref["mask"],axis=-1)
+        entry["reference_attempts"] = attempts
         entry["reference"] = dict(zip(("visible_span_m","occluded_fraction","coherence",
                                        "relative_span","temporal_consistency"),
                                       attributes[i,ref_t].tolist()))
-        ref = _view(ref_t, track[ref_t], frames, depth, valid, geom)
         center = np.median(ref["points"], axis=0)
         if trusted[ref_t]:
             refs[i] = np.eye(4)
@@ -247,13 +287,12 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
         if obj["physical_type"] == "rigid" and usable[ref_t] and max_views > 1:
             for t in keyframes(candidates,ref_t,scores[i],obs[i],geom["T_world_from_cam"],max_views):
                 view = _view(t,track[t],frames,depth,valid,geom)
-                T, info = _align(view,ref,track,frames,valid,depth,usable & target,indices)
+                T, info = _align(view,ref,track,frames,valid,depth,usable & (scores[i]>0),indices)
                 info["frame"] = int(indices[t])
                 entry["registrations"].append(info)
                 if T is not None:
                     align[i,t] = T
                     aligned.append((t,transform_points(T,view["points"]),view["rgb"],info))
-        size = float(np.clip(np.median(ref["depth"][ref["mask"]])/ref["K"][0,0]*1.5, .001, .008))
         comparison = {} if comparisons is not None else None
         xyz, color, fusion = fuse(ref,aligned,center,size,comparison)
         if comparison:
@@ -286,6 +325,6 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
                   scene_xyz=np.vstack(scene), scene_rgb=np.vstack(rgb), scene_labels=np.concatenate(labels),
                   xyz_local=np.vstack(cloud) if cloud else np.empty((0,3),np.float32),
                   rgb=np.vstack(colors) if colors else np.empty((0,3),np.uint8),
-                  offsets=np.asarray(offsets), T_world_from_local=refs,
+                  offsets=np.asarray(offsets), T_world_from_local=refs, ref_masks_packed=ref_masks,
                   T_ref_world_from_world=align, observed_centers_world=obs)
     return arrays, report

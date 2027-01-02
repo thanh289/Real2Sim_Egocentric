@@ -18,18 +18,27 @@ def density_filter(points, pitch):
     return distances < max(3.5*typical, typical+6*mad, 4*pitch)
 
 
-def _components(points, pitch):
+def component_labels(points, pitch):
     # Bound graph density even around very dense patches by grouping occupied cells.
     if len(points)<2:
-        return 1, 1.
+        return np.zeros(len(points), dtype=int)
     gaps = cKDTree(points).query(points,k=2)[0][:,1]
     step = max(2.5*pitch, 2.5*np.median(gaps))
-    cells, counts = np.unique(np.floor(points/step).astype(int),axis=0,return_counts=True)
+    cells, inv = np.unique(np.floor(points/step).astype(int),axis=0,return_inverse=True)
     tree = cKDTree(cells)
     graph = tree.sparse_distance_matrix(tree,1.74,output_type="coo_matrix")
     _, labels = connected_components(graph,directed=False)
-    mass = np.bincount(labels,weights=counts)/len(points)
+    return labels[inv.ravel()]
+
+
+def _components(points, pitch):
+    mass = np.bincount(component_labels(points,pitch))/len(points)
     return int((mass>=.05).sum()), float(mass.max())
+
+
+def fragmented(metrics):
+    """Do not hide a sizeable second piece behind a dominant component."""
+    return metrics["components"] >= 2 or metrics["largest_fraction"] < .90
 
 
 def _project(points, ref):
@@ -96,7 +105,8 @@ def _decision(single, merged, validation, size, density_gain):
         reasons.append("silhouette_leak")
     if merged["coverage"] < single["coverage"]-.025:
         reasons.append("lost_coverage")
-    if merged["largest_fraction"] < single["largest_fraction"]-.07:
+    if (merged["largest_fraction"] < single["largest_fraction"]-.07 or
+            ("components" in merged and fragmented(merged) and not fragmented(single))):
         reasons.append("fragmentation")
     if merged["depth_p90_m"] is None or merged["depth_p90_m"] > limit:
         reasons.append("depth_disagreement")
@@ -209,8 +219,10 @@ def assess(entry, track, excluded, trusted, spans, npoints, size, report):
         flags.append("unreliable_pose")
     if npoints<60:
         flags.append("few_points")
-    if m["largest_fraction"]<.8 or largest<.8 or m["components"]>=3:
+    if fragmented(m) or largest<.90:
         flags.append("fragmented")
+    if entry.get("identity", {}).get("ambiguous"):
+        flags.append("identity_uncertain")
     if m["coverage"]<.78 or m["precision"]<.90:
         flags.append("weak_silhouette")
     if report["removed_fraction"]>.1 or entry["ref_depth_fraction"]<.65:
