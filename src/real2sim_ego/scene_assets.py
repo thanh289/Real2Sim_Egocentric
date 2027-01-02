@@ -11,7 +11,7 @@ from .utils.cloud_quality import component_labels
 from .utils.geometry3d import transform_points
 from .utils.surface_repair import boundary_edges, split_regions, surfaces, trim_pinches
 
-VERSION = "6.4.4"
+VERSION = "6.4.4.1"
 
 
 def _main_patch(mesh):
@@ -191,10 +191,13 @@ def _topology(mesh, mask_holes, openings):
     # Bounded penalties. Preserve supported folds and openings even if the
     # object is far from planar or has many real holes.
     if openings["measurable"]:
-        extent = min(1.,openings["total_fraction"]/.015 + openings["largest_fraction"]/.005)
-        penalty = .08*extra/(extra+2.) + .14*extent + .08*roughness
+        # Keep distinguishing large defects past the review thresholds.
+        total = openings["total_fraction"]/.015
+        largest = openings["largest_fraction"]/.005
+        extent = .65*total/(1+total) + .35*largest/(1+largest)
+        penalty = .08*extra/(extra+2.) + .20*extent + .08*roughness
     else:
-        penalty = .22 + .08*roughness
+        penalty = .28 + .08*roughness
     return dict(holes=holes,excess_holes=extra,normal_variation=roughness,penalty=penalty,
                 openings=openings)
 

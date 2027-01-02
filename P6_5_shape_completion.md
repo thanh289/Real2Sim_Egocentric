@@ -1,5 +1,14 @@
 # P6.5 · Khôi phục phần khuất của vật trên Kaggle T4
 
+## Trạng thái triển khai P6.5.1–2
+
+Chạy lại [NB2d](notebooks/nb2d_scene_assets.ipynb) 6.4.4.1 rồi chạy [NB2e](notebooks/nb2e_shape_completion.ipynb) trên cùng dữ liệu. Có thể dùng lại NB2c 6.3.6. Từ lần tạo scene mới, NB2c ghi thêm SHA-256 của inventory và khóa depth. Scene cũ được kiểm tra qua SHA video, SHA audit, metadata, ID, timeline và các điểm mẫu đã chiếu lên mask. Kiểm tra này có thể bỏ sót thay đổi mask ngoài các điểm mẫu.
+
+1. NB2e dùng camera và chuyển động riêng của vật để chiếu điểm về frame tham chiếu. Chỉ nhận điểm từ vùng nhìn thấy riêng của vật, gần biên vật và nằm sau tay hoặc vật khác ở frame tham chiếu. Góc đã căn chỉnh có thể phủ quyết điểm nếu thấy nền hoặc depth mâu thuẫn. Điểm thưa không có đủ lân cận bị loại. Các vật không có góc bổ sung vẫn có thể thử model từ một ảnh. Mask thiếu hẳn một vật cần được xử lý ở bước nhận diện.
+2. Hệ tọa độ và đơn vị mét kế thừa NB2c. `observations.npz` lưu điểm gốc, điểm thêm, màu, chỉ số frame gốc và mask. `multiview.ply` là lần dựng lại bằng thuật toán NB2d nếu có điểm thêm và dựng được. Cả hai model nhận cùng crop RGBA với nền trung tính theo từng model. Mỗi model xuất một PLY căn chỉnh gần đúng bằng các trục chính, tỉ lệ đồng nhất và hiệu chỉnh tịnh tiến. `*_near_observation.npy` đánh dấu đỉnh cách điểm đo tối đa ba voxel. Mọi đỉnh của PLY do model sinh đều là dự đoán.
+3. Mỗi nhánh GPU có tiến trình riêng. TripoSR dùng lưới 192 và marching cubes trên CPU. TripoSG dùng FP16, decoder thường chia nhóm 8192 điểm và octree 7 → 8. Khi suy luận hết VRAM, thử lại một lần với lưới 128 và nhóm nhỏ hơn. Không nạp thêm model xóa nền. Đo thời gian nạp gồm cả tải checkpoint, tách lượt đầu có warm-up khỏi các lượt sau. Số đo GPU thực tế phải lấy từ báo cáo Kaggle.
+4. So sánh từng PLY trên cùng điểm gốc và điểm mới bằng 40.000 mẫu bề mặt. Tỉ lệ phủ phụ thuộc mật độ lấy mẫu và ngưỡng ba voxel. `outside_fraction` tính cả mẫu ra ngoài ảnh, bỏ qua vùng có vật che trong ảnh. Các chỉ số chưa kiểm chứng lòng rỗng, mặt sau, tiếp xúc hay chuyển động. Giữ nguyên asset NB2d và không thay collision. Kiểm chứng độc lập trên góc giữ riêng thuộc bước tiếp theo.
+
 ## Quyết định đề xuất
 
 Chạy **TripoSR** trước để có mốc so sánh nhẹ. Thử **TripoSG** trên cùng ảnh và cùng ngân sách nếu cần hình học tốt hơn. Với vật cứng bị tay che nhiều, thử **ForeHOI** riêng sau khi đo bộ nhớ của nhánh dựng vật. Giữ nguyên kết quả NB2d khi không đủ bằng chứng để thay thế. Đây là kế hoạch đánh giá, chưa có số đo T4 cho dữ liệu của dự án.

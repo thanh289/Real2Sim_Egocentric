@@ -1,10 +1,16 @@
 # Real2Sim_Egocentric (Human Video $\rightarrow$ MuJoCo)
 
-Real2Sim for egocentric RGB manipulation videos. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c → NB2d. NB3–NB4 still require the legacy single-object tabletop geometry.
+Real2Sim for egocentric RGB manipulation videos. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c → NB2d → NB2e (experimental). NB3–NB4 still require the legacy single-object tabletop geometry.
 
-## P6.4.4 · Visual quality and collision preflight
+## P6.5.1–2 · Multi-view recovery and single-GPU shape proposals
 
-The [P6.5 research note](P6_5_shape_completion.md) compares completion models for Kaggle T4 and hand-object video reconstruction. Model testing is a proposed next step.
+Run [NB2e](notebooks/nb2e_shape_completion.ipynb) with Internet on a Kaggle T4. Attach NB0 target_clips, NB2 audit, NB2b object_inventory, NB2c scene3d and NB2d asset_report.json from the same batch. Keep the optional NB2c depth_cache and NB2d assets/*.zip beside their respective reports for dense recovery and a direct mesh comparison. The [P6.5 notes](P6_5_shape_completion.md) describe input checks, limitations and the evaluation plan.
+
+NB2e uses registered rigid views to recover measured points behind occluders. TripoSR and TripoSG then use a common masked crop, each in a separate process. Set `MODELS=[]` for CPU-only recovery. `completion_diagnostics.zip` contains previews and the report. `proposals.zip` contains candidate PLYs, masks, source frame indices and fit data. The metrics use the input observations. NB2d remains authoritative for downstream work until independent validation.
+
+## P6.4.4.1 · Visual quality and collision preflight
+
+The opening penalty increases smoothly above the visual review thresholds. If every safe repair regresses, the selector compares near alternatives using connected coverage, footprint and geometry score. The review and collision thresholds are unchanged.
 
 Run [NB2d](notebooks/nb2d_scene_assets.ipynb) on Kaggle CPU with Internet. Attach the NB2c 6.3.6 output containing both `scene_report.json` and `scene3d/*.npz`. Set `SCENE_IN` to their common parent if auto-discovery finds multiple runs. Earlier NPZs lack the reference silhouette. Reuse NB2b and rerun NB2c with the previous depth cache when upgrading. There is no new checkpoint or API call.
 

@@ -211,6 +211,7 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
     else:
         status = "OK"
     meta.update(status=status, key=key, video_sha256=video_sha, depth_source=source,
+                inventory_sha256=hashlib.sha256(inv).hexdigest(), depth_key=depth_key,
                 audit_sha256=row["audit_sha256"], semantic_result_id=row["semantic_result_id"],
                 support_enabled=allow_plane, world_objects=world, fps=fps,
                 width=row["width"], height=row["height"], instance_ids=row["instance_ids"])

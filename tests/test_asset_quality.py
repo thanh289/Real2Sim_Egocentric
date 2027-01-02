@@ -5,6 +5,7 @@ import numpy as np
 from real2sim_ego.utils.asset_quality import (mask_voids, opening_metrics,
                                              select_geometry, assess_asset)
 from real2sim_ego.utils.surface_repair import surfaces
+from real2sim_ego.scene_assets import _topology
 from test_surface_repair import CAMERA, K, MASK, X, Y, select
 
 
@@ -25,6 +26,24 @@ def candidate(method, coverage, score):
 
 
 class TestQuality(unittest.TestCase):
+    def test_large_openings_do_not_saturate_at_review_threshold(self):
+        class Patch:
+            euler_number = -3
+            face_adjacency = []
+        def penalty(area):
+            return _topology(Patch(),0,dict(measurable=True,extra=4,
+                             largest_fraction=.01,total_fraction=area))["penalty"]
+        self.assertLess(penalty(.03),penalty(.06))
+
+    def test_unstable_alternatives_balance_multiple_losses(self):
+        base = candidate("baseline",.9,.99)
+        small = candidate("first",.6,.35)
+        broad = candidate("second",.58,.4)
+        broad[2].update(cloud_coverage=.74,main_fit=dict(mask_coverage=.78))
+        best = select_geometry([], [small,broad], [a[2] for a in (base,small,broad)])
+        self.assertEqual(best[2]["method"],"second")
+        self.assertGreater(best[2]["continuity_loss"],.08)
+
     def test_hole_position_and_size(self):
         center = (X-40)**2+(Y-40)**2<7**2
         elsewhere = (X-18)**2+(Y-18)**2<7**2

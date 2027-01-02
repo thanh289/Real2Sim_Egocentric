@@ -112,11 +112,18 @@ def select_geometry(shells, proxies, attempts):
         stable = [c for c in stable if continuity_loss(best,c[2])<=.08]
         return max(stable,key=lambda c:(c[3]=="rigid_shell",c[0]))
     if surfaces:
-        # When all safe repairs regress, minimize loss and request review.
-        # A primitive may still be useful if its own fit checks passed.
+        # When all repairs regress, compare near alternatives across all
+        # three metrics. A high area ratio can also mean lost fragments.
         least = min(c[2]["continuity_loss"] for c in surfaces)
-        shortlist = [c for c in shells+proxies if c[2].get("continuity_loss",0.)<=least+.01]
-        return max(shortlist,key=lambda c:c[0])
+        shortlist = [c for c in shells+proxies if c[2].get("continuity_loss",0.)<=least+.08]
+        def rank(candidate):
+            score, _, rec, kind = candidate
+            if kind=="primitive_proxy":
+                return score
+            return (score - .4*rec["continuity_loss"]
+                    - .3*max(0.,control["cloud_coverage"]-rec["cloud_coverage"])
+                    - .3*max(0.,control["main_fit"]["mask_coverage"]-rec["main_fit"]["mask_coverage"]))
+        return max(shortlist,key=rank)
     return max(proxies,key=lambda c:c[0])
 
 
