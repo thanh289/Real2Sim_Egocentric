@@ -11,15 +11,18 @@ def _label(image, text, xy, color=WHITE, size=.52):
     cv2.putText(image, text, xy, cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA)
 
 
-def _panel(xyz, rgb, width, height, angle, focus=None):
+def _panel(xyz, rgb, width, height, angle, focus=None, shared=None):
     panel = np.full((height,width,3), BG, np.uint8)
     if not len(xyz):
         _label(panel, "No points", (20,height//2))
         return panel
     theta = np.deg2rad(angle)
     c, s = np.cos(theta), np.sin(theta)
-    points = xyz @ np.array([[c,0,-s], [0,1,0], [s,0,c]])
+    rotation = np.array([[c,0,-s], [0,1,0], [s,0,c]])
+    points = xyz @ rotation
     bounds = points[focus] if focus is not None and np.any(focus) else points
+    if shared is not None:
+        bounds = shared @ rotation
     lo, hi = np.percentile(bounds[:,:2], [.5,99.5], axis=0)
     scale = min((width-40)/max(.01, hi[0]-lo[0]), (height-36)/max(.01, hi[1]-lo[1]))*.88
     pixels = np.rint((points[:,:2]-(lo+hi)*.5)*scale+[width/2,height/2]).astype(int)
@@ -31,9 +34,10 @@ def _panel(xyz, rgb, width, height, angle, focus=None):
     return panel
 
 
-def preview(frame, masks, data, meta):
+def preview(frame, masks, data, meta, comparisons=None):
+    comparisons = comparisons or {}
     count = len(meta["objects"])
-    canvas = np.full((380+188*count, 1110, 3), BG, np.uint8)
+    canvas = np.full((380+210*count+206*len(comparisons), 1110, 3), BG, np.uint8)
     anchor = meta["anchor_index"]
     _label(canvas, f"{meta['video']}    /    frame {meta['anchor_frame']}", (22,30), size=.62)
     usable = meta["camera_checks"]["usable_frames"]
@@ -55,14 +59,17 @@ def preview(frame, masks, data, meta):
     for x, angle, title in [(475,0,"Scene / front"),(793,55,"Scene / rotated 55 deg")]:
         _label(canvas, title, (x+5,62))
         canvas[78:356,x:x+310] = _panel(data["scene_xyz"], colors, 310, 278, angle, labels>=0)
+    y = 376
     for i, obj in enumerate(meta["objects"]):
-        y = 376+i*188
         color = PALETTE[i%len(PALETTE)]
         cv2.line(canvas,(20,y),(1090,y),(51,65,80),1)
         _label(canvas, f"{obj['id']} / {obj['name'][:36]}", (22,y+36), color,.56)
         _label(canvas, f"{obj['physical_type']}    {obj['status']}    {obj['quality']}",
                (22,y+62), (255,175,76) if obj["quality_flags"] else WHITE)
+        _label(canvas, f"{obj.get('reconstruction_role','object')}  /  {obj['geometry_grade']}",
+               (22,y+190), color, .48)
         if obj["status"] == "NO_DEPTH":
+            y += 210
             continue
         _label(canvas, f"Frame {obj['ref_frame']}    {obj['point_count']} pts    "
                        f"Used {obj['fused_views']}/{obj['aligned_views']} aligned", (22,y+88))
@@ -79,6 +86,27 @@ def preview(frame, masks, data, meta):
         xyz, rgb = data["xyz_local"][a:b], data["rgb"][a:b]
         for x, angle in [(475,0),(793,55)]:
             canvas[y+8:y+181,x:x+310] = _panel(xyz, rgb, 310, 173, angle)
+        y += 210
+        if i in comparisons:
+            pair = comparisons[i]
+            fusion = obj["fusion"]
+            chosen = fusion["decision"]=="fused"
+            shared = np.vstack((pair["single"][0],pair["candidate"][0]))
+            _label(canvas, "Same angle and scale / 55 deg", (22,y+38))
+            _label(canvas, "Fusion: "+fusion["decision"], (22,y+66), color)
+            _label(canvas, ", ".join(fusion["reasons"])[:48], (22,y+92), size=.45)
+            val = fusion["validation"]
+            if val:
+                _label(canvas, f"Held out: {1000*val['single_m']:.2f} -> {1000*val['fused_m']:.2f} mm",
+                       (22,y+123))
+            _label(canvas,f"Subsets tested: {len(fusion['attempts'])}",(22,y+150))
+            for x,key,title in [(475,"single","Single"),(793,"candidate","Fused candidate")]:
+                points,colors = pair[key]
+                if (key=="candidate")==chosen:
+                    title += " / selected"
+                _label(canvas,title,(x+5,y+20),color)
+                canvas[y+25:y+198,x:x+310] = _panel(points,colors,310,173,55,shared=shared)
+            y += 206
     return cv2.imencode(".jpg", cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR),
                         [cv2.IMWRITE_JPEG_QUALITY, 93])[1].tobytes()
 

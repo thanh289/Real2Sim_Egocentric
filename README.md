@@ -2,7 +2,7 @@
 
 Real2Sim for egocentric RGB manipulation videos. NB2c reconstructs multi-object point clouds in an estimated metric camera frame. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c. NB3–NB4 still require the legacy single-object tabletop geometry.
 
-## P6.3.3 and P6.3.4 · Scene geometry and object clouds
+## P6.3.5 · Scene geometry and object clouds
 
 Run [NB2c](notebooks/nb2c_scene_clouds.ipynb) after NB2b on a private Kaggle notebook with Internet and one or two T4s. No API key is needed. Use the same NB0 `target_clips/`, NB2 `stage2/audit/*.npz` or `stage2_diagnostics.zip`, and NB2b `object_inventory.zip` or its extracted directory. Keep the original audit intact. The inventory binds masks to the audit via SHA-256. Diagnostics JPEGs or a report alone cannot replace those inputs.
 
@@ -13,6 +13,10 @@ The anchor is a TARGET frame selected for object visibility and background featu
 To rerun a batch on Kaggle, set `DEPTH_CACHE_IN` to the previous NB2c `depth_cache/` directory if available. Matching video SHA-256, model configuration, dimensions, fps and frame indices enable read-only reuse. The new geometry version invalidates older scene results. `REFRESH` recomputes geometry while retaining valid depth.
 
 Rigid tracks choose views by quality, sightline, motion and temporal diversity. They attempt forward/backward optical flow (including bounded intermediate retries), Kabsch RANSAC and trimmed point-to-point ICP using SciPy cKDTree. Registration requires spatially distributed inliers, surface overlap and silhouette consistency. The local cloud filters isolated points by neighborhood density and inconsistent samples by distance and projected depth. NB2c compares silhouette coverage, fragmentation and depth scatter to the reference. When two or more additional views qualify it also tests held-out surface distances. A redundant or regressive result falls back to the reference. Nonrigid objects and failed alignments retain individual observations. No hidden surfaces, closed meshes, collision shapes or full 6DoF trajectories are inferred here.
+
+Reference selection considers occlusion, mask fragmentation, clipping, visible projected length after depth correction and stability in adjacent frames. For a rigid object, NB2c compares a fused proposal to the reference using up to four held-out observations. Symmetric truncated nearest-neighbor distances measure agreement, not true 3D accuracy. Consistent gains can relax the depth tolerance within a bounded range. Silhouette and fragmentation checks still apply. On failure, NB2c removes the riskiest observation and tests up to four frame subsets in total. Inspect `fusion.attempts` and the side-by-side images at equal scale. No new model or API calls are required for these checks.
+
+`geometry_grade` recommends a route for each object. `mesh_candidate` allows a rigid mesh attempt, `proxy_only` keeps a partial or nonrigid surface, and `insufficient` indicates unreliable geometry or placement. This stage only produces point clouds. A support-only inventory with usable depth receives PARTIAL.
 
 ### Output contract
 
@@ -42,13 +46,17 @@ Each scene JSON contains stable object IDs within a clip, roles, physical types,
 
 Offline checks with `src` on PYTHONPATH use `python tests/test_semantics.py`. They need no API key.
 
-## P6.2.4.1 · Transfer roles and selective SAM2 repair
+## P6.2.5 · Interaction supports, transfer roles and selective SAM2 repair
 
 Use [NB2b](notebooks/nb2b_verify_masks.ipynb) with the original NB2 `audit/*.npz` or diagnostics ZIP. Use a fresh Kaggle session after updating source.
 
 - The default `MODE="fuse_only"` replays an existing `verification_report.json`, its directory, or either verification ZIP without an API call. Older reports lack the three observations required for direction. Qualifying participants are exported as `endpoint`.
 - `MODE="verify_and_fuse"` runs a new verification first. New NB0b and NB2b responses can distinguish transfer sources and destinations from incidental nearby containers. New verification can classify existing mask proposals. Objects that were never tracked need a new upstream run. DRY_RUN only renders previews in this mode.
 - The default `ENABLE_REPAIR=True` requires a GPU, Internet for SAM2, and matching NB0 `target_clips` in **either** mode. Set it to False for CPU-only classification. CPU replay needs no RGB. The original NB2 data is never overwritten.
+
+Replay the existing verification with `fuse_only` to rebuild the inventory. Replace the earlier NB2c input with the new `object_inventory.zip`. The same audit files and matching depth cache can be reused.
+
+The inventory records `reconstruction_role` as `active`, `interaction_support` or `transfer_endpoint`. A verified support must have a reliable track and evidence from matched hand/time windows, repeated proximity to a declared endpoint, or contact with a retained actor during a declared phase. Reassigned supports need high confidence and overlap with a semantic box. An interaction support cannot establish another indirect interaction. A support-only inventory retains the support and reports `support_only` plus any missing boxes. This role is separate from an estimated plane in NB2c.
 
 Stable, visually verified transfer endpoints can be retained without hand contact. An endpoint that is also held can receive an optional retry while retaining its original mask if repair fails. Relative motion labels describe image-space motion and can be affected by egocentric camera movement. They do not prove a physical grasp.
 
@@ -65,7 +73,7 @@ For contact gaps, new mask pixels are limited to the region between the object a
 The batch follows the verification report, including its clip limit. Each row must match the original NB2 audit SHA-256, video, semantic result and mask IDs. Missing or stale audits and failed verification calls yield ERROR. NO_KEEP is a valid empty inventory. Inspect `inventory_report.json` for per-track evidence, the source ID and the decision. Review the following provisional rules before scaling up.
 
 - KEEP requires a named object, interaction or transfer evidence and temporal or motion evidence. A supported known object may survive a medium-confidence match. Assigning a new identity to an anonymous track requires a high-confidence match. Clean SKIPPED clips can retain NB2 tracks as `nb2_clean_unverified`.
-- CONTEXT separates supports and incidental objects. REVIEW retains unresolved contradictions in the report. REJECT and DUPLICATE exclude false positives and redundant masks. REPAIR marks outstanding problems. Accepted replacements are exported with reason `repaired`.
+- CONTEXT retains passive supports and incidental objects in the audit. REVIEW retains unresolved contradictions in the report. REJECT and DUPLICATE exclude false positives and redundant masks. REPAIR marks outstanding problems. Accepted replacements are exported with reason `repaired`.
 - Roles are semantic hypotheses. Left/right counts describe 2D proximity during expected frames. They cannot establish a grasp. Indirect tracks depend on a retained direct partner. Multiple kept objects can coexist, including stationary ones.
 
 `object_inventory.zip` includes the report and `inventory/<stem>.npz` per successful or empty clip. After extraction, use `load_stage_npz` and `multi_object.unpack(arrays, meta, object_id, meta["width"])`. The first dimension follows `meta["instance_ids"]` in semantic ID order of the selected tracks. Use `objects[].mask_index` inside this archive and `tracks[].source_index` for the original audit. Frame indices, TARGET flags and hand proximity remain aligned with NB2. Pass the inventory and matching NB2 audit to NB2c.

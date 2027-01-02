@@ -60,46 +60,78 @@ def _metrics(points, ref, pitch):
                 depth_p90_m=float(np.percentile(error,90)) if len(error) else None)
 
 
-def _validation(ref_cloud, extras, size):
-    """Leave out up to two aligned observations when comparing surface distances."""
+def _validation(ref_points, single, extras, size):
+    """Leave out one observation at a time. Penalize added surface far from that view too."""
     if len(extras)<2:
         return None
-    baseline = cKDTree(ref_cloud)
+    baseline = cKDTree(single)
     trials = []
-    for i in subset(len(extras),2):
-        train = [ref_cloud]+[x for j,x in enumerate(extras) if j!=i]
-        test = extras[i][subset(len(extras[i]),1800)]
-        # Voxel average the other views before measuring the held-out residual.
-        train = np.vstack(train)
+    for i in subset(len(extras),4):
+        train = np.vstack([ref_points]+[x for j,x in enumerate(extras) if j!=i])
         xyz,_ = voxelize(train,np.zeros_like(train),size,16000)
+        test = extras[i][subset(len(extras[i]),1800)]
+        observed = cKDTree(extras[i])
         def loss(tree):
-            return float(np.minimum(tree.query(test)[0],5*size).mean())
+            # Symmetric truncated distances reduce the advantage of merely adding more points.
+            sample = tree.data[subset(len(tree.data),1800)]
+            into = np.minimum(tree.query(test)[0],5*size).mean()
+            back = np.minimum(observed.query(sample)[0],5*size).mean()
+            return .5*(into+back)
         trials.append([loss(baseline),loss(cKDTree(xyz))])
     before, after = np.mean(trials,axis=0)
-    return dict(single_m=float(before), fused_m=float(after), trials=len(trials))
+    return dict(single_m=float(before), fused_m=float(after), trials=len(trials),
+                improved=sum(int(b<a) for a,b in trials),
+                relative_gain=float((before-after)/max(before,1e-8)))
 
 
-def fuse(ref, aligned, center, size):
-    """Filter inconsistent points and compare the result to the single-view baseline."""
+def _decision(single, merged, validation, size, density_gain):
+    """Depth can disagree with a noisy reference only with independent corroboration."""
+    gain = validation["relative_gain"] if validation else 0.
+    consistent = validation and 2*validation["improved"]>=validation["trials"]
+    # Never relax the silhouette, connectedness or absolute depth safety limits.
+    allowance = float(np.clip((gain-.05)/.25,0,1)) if consistent else 0.
+    limit = min(.018, (single["depth_p90_m"] or 0)+max(.006,2*size)+allowance*min(.006,2*size))
+    reasons = []
+    if merged["precision"] < max(.90,single["precision"]-.025):
+        reasons.append("silhouette_leak")
+    if merged["coverage"] < single["coverage"]-.025:
+        reasons.append("lost_coverage")
+    if merged["largest_fraction"] < single["largest_fraction"]-.07:
+        reasons.append("fragmentation")
+    if merged["depth_p90_m"] is None or merged["depth_p90_m"] > limit:
+        reasons.append("depth_disagreement")
+    if validation and validation["fused_m"] > validation["single_m"]*1.08+.1*size:
+        reasons.append("held_out_regression")
+    benefit = (merged["coverage"] > single["coverage"]+.02
+               or merged["largest_fraction"] > single["largest_fraction"]+.05
+               or (consistent and gain>.03))
+    if not validation and density_gain>1.1 and (merged["depth_p90_m"] or 0)<1.5*size:
+        benefit = True
+    decision = "regression" if reasons else ("fused" if benefit else "no_gain")
+    return decision, reasons, float(limit)
+
+
+def fuse(ref, aligned, center, size, comparison=None):
+    """Prefer all useful views. On failure, prune the riskiest view and validate again."""
     base = ref["points"]
     keep = density_filter(base,size)
-    single, rgb = voxelize(base[keep]-center,ref["rgb"][keep],size,16000)
+    source = base[keep]-center
+    colors = ref["rgb"][keep]
+    single, rgb = voxelize(source,colors,size,16000)
     baseline = _metrics(single+center,ref,size)
     report = dict(single=baseline, removed_fraction=float(1-keep.mean()),
-                  decision="single_view", used_frames=[ref["t"]])
+                  decision="single_view", used_frames=[ref["t"]], attempts=[])
     if not aligned:
         return single,rgb,report
     tree = cKDTree(base[keep])
-    xyzs, colors, used = [], [], []
+    pool = []
     for t,points,color,info in aligned:
         x,y,z,inside = _project(points,ref)
         d = tree.query(points)[0]
-        # The registration tolerance applies to object motion. Use a tighter
-        # distance for adding individual samples to a surface.
         tolerance = max(2.5*size, .6*info["tolerance_m"])
         seen = ref["mask"][y,x]
-        same_depth = abs(z-ref["depth"][y,x]) <= tolerance
-        good = inside & (d<=tolerance) & (~seen | same_depth) & density_filter(points,size)
+        delta = abs(z-ref["depth"][y,x])
+        good = inside & (d<=tolerance) & (~seen | (delta<=tolerance)) & density_filter(points,size)
         info["retained_fraction"] = float(good.mean())
         if good.sum() < max(12,.4*len(points)):
             info["fusion"] = "sparse_support"
@@ -107,39 +139,48 @@ def fuse(ref, aligned, center, size):
         if np.quantile(d[good],.9)<.05*size:
             info["fusion"] = "redundant"
             continue
-        xyzs.append(points[good]-center)
-        colors.append(color[good])
-        used.append(t)
-    if not used:
+        overlap = good & seen
+        dz = float(np.quantile(delta[overlap],.9)) if overlap.any() else tolerance
+        risk = (dz/tolerance + 2*(1-float(seen[good].mean())) +
+                (1-info["retained_fraction"]) + info.get("median_error_m",0)/tolerance)
+        info.update(depth_p90_m=dz, fusion_risk=float(risk))
+        pool.append((t,points[good]-center,color[good],info))
+    if not pool:
         report["decision"] = "no_useful_views"
         return single,rgb,report
-    xyz, color = voxelize(np.vstack([base[keep]-center]+xyzs),
-                          np.vstack([ref["rgb"][keep]]+colors),size,16000)
-    retain = density_filter(xyz,size)
-    xyz,color = xyz[retain],color[retain]
-    merged = _metrics(xyz+center,ref,size)
-    validation = _validation(single,xyzs,size)
-    report.update(candidate=merged,validation=validation)
-    worse = (merged["precision"] < baseline["precision"]-.025
-             or merged["coverage"] < baseline["coverage"]-.025
-             or merged["largest_fraction"] < baseline["largest_fraction"]-.07
-             or merged["depth_p90_m"] is None
-             or merged["depth_p90_m"] > (baseline["depth_p90_m"] or 0)+max(.006,2*size))
-    gain = (merged["coverage"] > baseline["coverage"]+.02
-            or merged["largest_fraction"] > baseline["largest_fraction"]+.05)
-    if validation:
-        worse |= validation["fused_m"] > validation["single_m"]*1.08+.1*size
-        gain |= validation["fused_m"] < .97*validation["single_m"]
-    # With only two views, retain denser sampling only near the observed depth.
-    elif len(xyz) > 1.10*len(single) and (merged["depth_p90_m"] or 0) < 1.5*size:
-        gain = True
-    report["decision"] = "regression" if worse else ("fused" if gain else "no_gain")
-    for _,_,_,info in aligned:
-        info.setdefault("fusion",report["decision"])
-    if report["decision"] != "fused":
-        return single,rgb,report
-    report["used_frames"].extend(used)
-    return xyz,color,report
+
+    # Bound CPU cost on Kaggle even when MAX_VIEWS is large.
+    for attempt in range(min(4,len(pool))):
+        extras = [v[1] for v in pool]
+        xyz, color = voxelize(np.vstack([source]+extras),
+                              np.vstack([colors]+[v[2] for v in pool]),size,16000)
+        retain = density_filter(xyz,size)
+        xyz,color = xyz[retain],color[retain]
+        merged = _metrics(xyz+center,ref,size)
+        validation = _validation(source,single,extras,size)
+        decision, reasons, limit = _decision(baseline,merged,validation,size,len(xyz)/len(single))
+        report["attempts"].append(dict(frames=[v[3].get("frame",v[0]) for v in pool],
+                                       decision=decision, reasons=reasons, depth_limit_m=limit,
+                                       validation=validation, metrics=merged))
+        # Compare against the retained candidate, or show the original rejection.
+        if attempt==0 or decision=="fused":
+            report.update(candidate=merged,validation=validation,decision=decision,
+                          reasons=reasons,depth_limit_m=limit)
+            if comparison is not None:
+                comparison.update(single=(single,rgb),candidate=(xyz,color))
+        if decision=="fused":
+            report["used_frames"].extend(v[0] for v in pool)
+            for v in pool:
+                v[3]["fusion"] = "fused"
+            return xyz,color,report
+        if len(pool)==1 or attempt==3:
+            break
+        worst = max(range(len(pool)),key=lambda j:pool[j][3]["fusion_risk"])
+        dropped = pool.pop(worst)
+        dropped[3]["fusion"] = "pruned"
+    for v in pool:
+        v[3]["fusion"] = decision
+    return single,rgb,report
 
 
 def assess(entry, track, excluded, trusted, spans, npoints, size, report):
@@ -187,3 +228,11 @@ def assess(entry, track, excluded, trusted, spans, npoints, size, report):
                  blocked_hull_fraction=hidden, span_variation=variation,
                  width_variation=width_variation), quality="limited" if flags else
                  "multi_view" if entry["fused_views"]>1 else "single_view")
+
+    # A route is a downstream suggestion for observed geometry, not a completed asset.
+    if not trusted or npoints<60 or m["coverage"]<.45 or m["largest_fraction"]<.45:
+        entry["geometry_grade"] = "insufficient"
+    elif flags or not rigid:
+        entry["geometry_grade"] = "proxy_only"
+    else:
+        entry["geometry_grade"] = "mesh_candidate"

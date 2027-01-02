@@ -196,15 +196,16 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
     depth, valid, K, source = get_depth(provider, frames, idx, row, legacy,
                                       out/"depth_cache"/filename, depth_key, save_depth, prior)
     allow_plane = support and original.get("support_hint") != "none_visible"
+    comparisons = {}
     arrays, meta = reconstruct(frames, depth, valid, K, masks, excluded, row, idx, target,
-                               max_views=max_views, support=allow_plane)
+                               max_views=max_views, support=allow_plane, comparisons=comparisons)
     objects = meta["objects"]
     world = sum(o["status"] == "WORLD" for o in objects)
     if not objects:
         status = "NO_KEEP"
     elif not len(arrays["xyz_local"]):
         status = "NO_DEPTH"
-    elif (world < len(objects) or meta["camera_checks"]["usable_frames"] < .5*meta["target_frames"]
+    elif (meta["support_only"] or world < len(objects) or meta["camera_checks"]["usable_frames"] < .5*meta["target_frames"]
           or any(not o["in_snapshot"] or o["quality"] == "limited" for o in objects)):
         status = "PARTIAL"
     else:
@@ -213,7 +214,7 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
                 audit_sha256=row["audit_sha256"], semantic_result_id=row["semantic_result_id"],
                 support_enabled=allow_plane, world_objects=world, fps=fps,
                 width=row["width"], height=row["height"], instance_ids=row["instance_ids"])
-    jpg = preview(frames[meta["anchor_index"]], masks, arrays, meta)
+    jpg = preview(frames[meta["anchor_index"]], masks, arrays, meta, comparisons)
     save_stage_npz(path, arrays, meta)
     thumb.parent.mkdir(exist_ok=True)
     thumb.write_bytes(jpg)
@@ -278,7 +279,10 @@ def finish(out, inventory_path, shards=1, limit=None, export_ply=True):
         results.extend(actual)
     results.sort(key=lambda r:r["video"])
     objects = [o for r in results for o in r.get("objects",[])]
-    summary = dict(version=VERSION, quality_counts=dict(Counter(o["quality"] for o in objects)),
+    summary = dict(version=VERSION,
+                   grade_counts=dict(Counter(o["geometry_grade"] for o in objects)),
+                   support_only_count=sum(bool(r.get("support_only")) for r in results),
+                   quality_counts=dict(Counter(o["quality"] for o in objects)),
                    quality_flags=dict(Counter(flag for o in objects for flag in o["quality_flags"])),
                    fusion_counts=dict(Counter(o["fusion"]["decision"] for o in objects if "fusion" in o)),
                    support_count=sum(len(r.get("support_planes",[])) for r in results),

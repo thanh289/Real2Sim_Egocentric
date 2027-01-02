@@ -1,4 +1,4 @@
-"""P6.3.3–4. Shared camera frame and per-instance observed surfaces."""
+"""P6.3.5. Shared camera frame and per-instance observed surfaces."""
 from __future__ import annotations
 
 import cv2
@@ -10,7 +10,7 @@ from .utils.scene_checks import check_camera, support_candidates
 from .utils.ego_motion import camera_path, lift
 from .utils.geometry3d import transform_points
 
-VERSION = "6.3.4"
+VERSION = "6.3.5"
 
 
 def camera_geometry(frames, blocked, depth, valid, K, anchor):
@@ -53,8 +53,10 @@ def _clean(mask, depth):
     return result
 
 
-def _scores(masks, depth, valid, target):
+def _scores(masks, depth, valid, target, excluded, intrinsics):
+    """Estimate completeness from visible span, occlusion and local temporal agreement."""
     scores = np.zeros(masks.shape[:2], np.float32)
+    attributes = np.zeros((*scores.shape,5),np.float32)
     for i, track in enumerate(masks):
         for t in np.flatnonzero(target):
             m = track[t]
@@ -65,13 +67,54 @@ def _scores(masks, depth, valid, target):
             n = int(clean.sum())
             if n < 12 or n < .3*area:
                 continue
-            clipped = clean[0].any() or clean[-1].any() or clean[:, 0].any() or clean[:, -1].any()
             x,y,w,h = cv2.boundingRect(clean.astype(np.uint8))
+            clipped = x==0 or y==0 or x+w==m.shape[1] or y+h==m.shape[0]
             crop = clean[y:y+h,x:x+w].astype(np.uint8)
             _,_,stats,_ = cv2.connectedComponentsWithStats(crop)
-            coherence = stats[1:,cv2.CC_STAT_AREA].max()/n
-            scores[i,t] = np.sqrt(n)*(n/area)*(.7 if clipped else 1.)*(.5+.5*coherence)
-    return scores / np.maximum(1., scores.max(axis=1, keepdims=True))
+            coherence = float(stats[1:,cv2.CC_STAT_AREA].max()/n)
+            hull = np.zeros_like(crop)
+            cv2.fillConvexPoly(hull,cv2.convexHull(cv2.findNonZero(crop)),1)
+            hidden = np.count_nonzero(hull & ~crop & excluded[t,y:y+h,x:x+w])/max(1,int(hull.sum()))
+            # The projected major axis retains evidence of a narrow extremity
+            # even when two pieces are separated by a gripping hand.
+            yy,xx = np.where(crop)
+            ids = pixel_subset(xx,yy,512)
+            xy = np.column_stack((xx[ids],yy[ids])).astype(float)
+            xy -= xy.mean(0)
+            axis = np.linalg.eigh(xy.T@xy)[1][:,-1]
+            length = np.ptp(np.percentile(xy@axis,[1,99]))
+            metres = max(1,length)*np.median(depth[t][clean])/intrinsics[t,0,0]
+            attributes[i,t,:3] = [metres,hidden,coherence]
+            scores[i,t] = (n**.35*(n/area)*(.65 if clipped else 1.)
+                           *(.65+.35*coherence)*(1-.55*hidden))
+    return scores / np.maximum(1e-6, scores.max(axis=1,keepdims=True)), attributes
+
+
+def _reference_scores(scores, attributes, objects, geom):
+    """Use metric spans only after drift correction, independently of anchor selection."""
+    scale = np.where(np.isfinite(geom["depth_scale"]),geom["depth_scale"],1.)
+    attributes[:,:,0] *= scale[None,:]
+    for i in range(len(objects)):
+        sampled = np.flatnonzero((scores[i]>0) & geom["fusion_valid"])
+        seen = sampled if len(sampled) else np.flatnonzero(scores[i]>0)
+        if not len(seen):
+            continue
+        spans = attributes[i,:,0]
+        typical = max(1e-6,float(np.percentile(spans[seen],85)))
+        rigid = objects[i]["physical_type"]=="rigid"
+        for t in seen:
+            # Do not reward isolated large mask leaks or penalize an entire
+            # sequence of valid smaller views due to a single large outlier.
+            neighbors = seen[(abs(seen-t)<=3) & (seen!=t)]
+            consistency = 1.
+            if len(neighbors)>=2:
+                local = np.median(spans[neighbors])
+                consistency = min(local,spans[t])/max(local,spans[t],1e-6)
+            completeness = min(1.,spans[t]/typical)
+            attributes[i,t,3:] = [completeness,consistency]
+            weight = .5 if rigid else .15
+            scores[i,t] *= (1-weight*(1-completeness))*(1-.35*(1-consistency))
+    return scores / np.maximum(1e-6, scores.max(axis=1,keepdims=True))
 
 
 def _view(t, mask, frames, depth, valid, geometry):
@@ -103,7 +146,7 @@ def _align(view, ref, track, frames, valid, depth, usable, indices):
 
 
 def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices, target,
-                max_views=5, support=True):
+                max_views=5, support=True, comparisons=None):
     """Build a simultaneous scene snapshot and separate object-local reference clouds."""
     n, h, w = frames.shape[:3]
     objects = meta["objects"]
@@ -119,7 +162,7 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
     blocked = excluded | masks.any(axis=0)
     # Pixels claimed by two instances have ambiguous depth ownership.
     masks = masks & (masks.sum(axis=0, dtype=np.uint16) == 1)
-    scores = _scores(masks, depth, valid, target)
+    scores, attributes = _scores(masks, depth, valid, target, excluded, intrinsics)
     coverage = (scores > 0).sum(axis=0)
     background = (valid & ~blocked).mean(axis=(1, 2))
     texture = np.zeros(n)
@@ -135,6 +178,7 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
     trusted = geom["camera_valid"]
     camera = check_camera(geom, depth, valid, blocked, target, anchor, indices)
     usable = geom["fusion_valid"]
+    scores = _reference_scores(scores, attributes, objects, geom)
     planes, checks = support_candidates(objects, masks, scores, blocked, depth, valid,
                                          geom, target, indices) if support else ([], {})
     obs = np.full((len(objects), n, 3), np.nan, np.float32)
@@ -157,7 +201,7 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
     append_scene(valid[anchor] & ~blocked[anchor], -1, 25000)
     for i, (obj, track) in enumerate(zip(objects, masks)):
         entry = dict(obj, status="NO_DEPTH", registrations=[], fused_views=0,
-                     quality="limited", quality_flags=["no_depth"])
+                     geometry_grade="insufficient", quality="limited", quality_flags=["no_depth"])
         summaries.append(entry)
         if scores[i,anchor] > 0:
             append_scene(_clean(track[anchor] & valid[anchor], depth[anchor]), i, 12000)
@@ -170,6 +214,9 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
         candidates = registered[usable[registered]]
         eligible = candidates if len(candidates) else registered if len(registered) else visible
         ref_t = int(eligible[scores[i,eligible].argmax()])
+        entry["reference"] = dict(zip(("visible_span_m","occluded_fraction","coherence",
+                                       "relative_span","temporal_consistency"),
+                                      attributes[i,ref_t].tolist()))
         ref = _view(ref_t, track[ref_t], frames, depth, valid, geom)
         center = np.median(ref["points"], axis=0)
         if trusted[ref_t]:
@@ -207,7 +254,10 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
                     align[i,t] = T
                     aligned.append((t,transform_points(T,view["points"]),view["rgb"],info))
         size = float(np.clip(np.median(ref["depth"][ref["mask"]])/ref["K"][0,0]*1.5, .001, .008))
-        xyz, color, fusion = fuse(ref,aligned,center,size)
+        comparison = {} if comparisons is not None else None
+        xyz, color, fusion = fuse(ref,aligned,center,size,comparison)
+        if comparison:
+            comparisons[i] = comparison
         fusion["used_frames"] = [int(indices[t]) for t in fusion["used_frames"]]
         cloud.append(xyz)
         colors.append(color)
@@ -223,6 +273,8 @@ def reconstruct(frames, depth, valid, intrinsics, masks, excluded, meta, indices
         assess(entry,track,excluded[ref_t],usable[ref_t],spans,len(xyz),size,fusion)
     errors = geom["camera_error_px"]
     report = dict(video=meta["video"], version=VERSION, objects=summaries,
+                  support_only=bool(meta.get("support_only",False)),
+                  missing_boxes=meta.get("missing_boxes",[]),
                   anchor_index=anchor, anchor_frame=int(indices[anchor]), support_plane=planes[0] if planes else None,
                   support_planes=planes, support_checks=checks, camera_checks=camera,
                   scale_range=np.nanpercentile(geom["depth_scale"],[0,100]).tolist(),

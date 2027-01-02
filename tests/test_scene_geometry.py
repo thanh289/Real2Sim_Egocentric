@@ -17,7 +17,7 @@ from real2sim_ego.io_schema import save_stage_npz, load_stage_npz
 from real2sim_ego.scene_geometry import reconstruct, _align
 from real2sim_ego.stages import stage2c_clouds as stage
 from real2sim_ego.utils.cloud_registration import register, keyframes
-from real2sim_ego.utils.cloud_quality import density_filter, fuse
+from real2sim_ego.utils.cloud_quality import density_filter, fuse, _decision
 from real2sim_ego.utils.scene_checks import check_camera
 
 
@@ -53,6 +53,8 @@ class GeometryTest(unittest.TestCase):
         self.assertEqual(rigid["fused_views"],1)
         self.assertEqual(rigid["fusion"]["decision"],"no_useful_views")
         self.assertEqual(meta["objects"][1]["fused_views"],1)
+        self.assertEqual(rigid["geometry_grade"],"mesh_candidate")
+        self.assertEqual(meta["objects"][1]["geometry_grade"],"proxy_only")
         self.assertEqual(set(arr["scene_labels"]),{-1,0,1})
         self.assertNotIn(meta["anchor_index"], (0,6))
         np.testing.assert_allclose(arr["T_world_from_local"][:,2,3],[.78,.84],atol=.001)
@@ -90,6 +92,7 @@ class GeometryTest(unittest.TestCase):
         arr,meta = reconstruct(*args)
         self.assertGreaterEqual(meta["objects"][0]["ref_index"],3)
         self.assertEqual(meta["objects"][1]["status"],"NO_DEPTH")
+        self.assertEqual(meta["objects"][1]["geometry_grade"],"insufficient")
         self.assertTrue(np.isfinite(arr["xyz_local"]).all())
         self.assertTrue(np.isfinite(arr["scene_xyz"]).all())
 
@@ -253,6 +256,42 @@ class GeometryTest(unittest.TestCase):
         _,_,report = fuse(ref,bad,np.zeros(3),.004)
         self.assertEqual(report["used_frames"],[0])
 
+        # A conflicting parallel surface spoils the full set but not the two good views.
+        bad_info = dict(tolerance_m=.024)
+        comparison = {}
+        valid = [(t,pts,rgb,dict(tolerance_m=.01)) for t in (1,2)]
+        _,_,result = fuse(ref,valid+[(3,pts+[0,0,.013],rgb,bad_info)],
+                          np.zeros(3),.004,comparison)
+        self.assertEqual(result["used_frames"],[0,1,2])
+        self.assertEqual(result["attempts"][0]["decision"],"regression")
+        self.assertEqual(bad_info["fusion"],"pruned")
+        self.assertEqual(set(comparison),{"single","candidate"})
+        json.dumps(result,allow_nan=False)
+
+    def test_adaptive_depth_requires_independent_gain(self):
+        baseline = dict(depth_p90_m=.0002,precision=1.,coverage=.99,largest_fraction=.99)
+        candidate = dict(baseline,depth_p90_m=.009,precision=.995)
+        gain = dict(relative_gain=.32,improved=3,trials=4,single_m=.004,fused_m=.00272)
+        def decision(values, validation):
+            return _decision(baseline,values,validation,.003,1.)
+        self.assertEqual(decision(candidate,gain)[0],"fused")
+        self.assertEqual(decision(candidate,None)[0],"regression")
+        self.assertEqual(decision(candidate,dict(gain,improved=1))[0],"regression")
+        self.assertIn("silhouette_leak",decision(dict(candidate,precision=.92),gain)[1])
+        self.assertIn("depth_disagreement",decision(dict(candidate,depth_p90_m=.025),gain)[1])
+
+    def test_reference_prefers_complete_view_over_large_crop(self):
+        frames,depth,valid,K,masks,hands,meta,idx,target = example()
+        masks[0] = False
+        masks[0,:,75:95,40:146] = True
+        # An occluder hides most of the thin end, leaving a higher-area fragment.
+        masks[0,2] = False
+        masks[0,2,60:111,90:148] = True
+        depth[:,60:130,35:150] = .78
+        _,r = reconstruct(frames,depth,valid,K,masks,hands,meta,idx,target,max_views=1)
+        self.assertNotEqual(r["objects"][0]["ref_index"],2)
+        self.assertAlmostEqual(r["objects"][0]["reference"]["relative_span"],1.,places=2)
+
     def test_depth_provider_without_table_or_primary(self):
         import torch
         class Model:
@@ -290,6 +329,9 @@ class BatchTest(unittest.TestCase):
             rows = []
             for stem in ("one", "two"):
                 meta = dict(base, video=stem+".mp4")
+                if stem=="two":
+                    meta.update(support_only=True,missing_boxes=["c"],
+                                objects=[dict(o,reconstruction_role="interaction_support") for o in base["objects"]])
                 writer = cv2.VideoWriter(str(root/meta["video"]), cv2.VideoWriter_fourcc(*"mp4v"), 30, (288,192))
                 for frame in np.repeat(frames,2,axis=0):
                     writer.write(frame)
@@ -313,10 +355,15 @@ class BatchTest(unittest.TestCase):
             self.assertEqual([p.wait(timeout=90) for p in workers],[0,0])
             summary = stage.finish(out,root,shards=2)
             self.assertEqual(summary["depth_sources"],{"NB2":2})
-            self.assertEqual(summary["counts"],{"OK":2})
+            self.assertEqual(summary["counts"],{"OK":1,"PARTIAL":1})
+            self.assertEqual(summary["support_only_count"],1)
+            self.assertEqual(summary["grade_counts"],{"mesh_candidate":2,"proxy_only":2})
             for stem in ("one","two"):
                 arrays,meta = load_stage_npz(out/"scene3d"/(stem+".npz"))
                 self.assertEqual(meta["video"],stem+".mp4")
+                if stem=="two":
+                    self.assertEqual(meta["status"],"PARTIAL")
+                    self.assertEqual(meta["missing_boxes"],["c"])
                 self.assertTrue(np.all(arrays["sample_counts"][:,target] > 0))
                 with ZipFile(out/"scene3d"/(stem+"_ply.zip")) as archive:
                     self.assertEqual(set(archive.namelist()),{"scene.ply","local_0.ply","local_1.ply"})

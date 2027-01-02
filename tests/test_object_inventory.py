@@ -87,6 +87,71 @@ class TestInventory(unittest.TestCase):
         result = self.fuse()
         self.assertEqual([t["decision"] for t in result["tracks"]], ["REJECT", "CONTEXT"])
 
+    def test_support_only_with_matched_phase_and_uncertain_direction(self):
+        self.left.update(roles=["target","support"],status="REVIEW",issues=["possible_support"])
+        self.meta["supported"] = ["p"]
+        self.row["inventory"] = plan(self.meta)[1]
+        self.row["results"][0].update(transfer_role="endpoint")
+        self.row["results"][1] = answer("M2","p","","wrong")
+        result = self.fuse()
+        self.assertTrue(result["support_only"])
+        self.assertEqual(result["instance_ids"],["a"])
+        support = result["objects"][0]
+        self.assertEqual(support["reconstruction_role"],"interaction_support")
+        self.assertEqual(support["support_basis"],"phase_contact")
+        self.assertEqual(support["transfer_role"],"none")
+        self.assertIn("b",result["missing_boxes"])
+        self.left["issues"].append("mostly_hand")
+        self.assertEqual(self.fuse()["status"],"NO_KEEP")
+
+    def test_reidentified_support_needs_binding_and_repeated_contact(self):
+        self.right.update(roles=["target","support"],status="REVIEW",prompts=[dict(t=2,box=[44,8,54,20])])
+        self.row["inventory"] = plan(self.meta)[1]
+        result = self.fuse()
+        self.assertEqual(result["instance_ids"],["a","b"])
+        self.assertFalse(result["support_only"])
+        self.assertEqual(result["objects"][1]["source_id"],"p")
+        self.assertEqual(result["objects"][1]["reconstruction_role"],"interaction_support")
+        self.right["prompts"][0]["box"] = [15,8,25,20]
+        self.assertEqual(self.fuse()["instance_ids"],["a"])
+        self.right["prompts"][0]["box"] = [44,8,54,20]
+        self.arr["instance_hand_near"][1,2:5] = False
+        self.assertEqual(self.fuse()["instance_ids"],["a"])
+        self.arr["instance_hand_near"][1,:,1] = True
+        self.right["expected"] = [[1,5,"left_hand"]]
+        self.assertEqual(self.fuse()["instance_ids"],["a"])
+        self.right["expected"] = []
+        self.assertEqual(self.fuse()["instance_ids"],["a"])
+
+    def test_tool_on_support_needs_spatial_contact_and_kept_actor(self):
+        self.left.update(roles=["support"],status="REVIEW",issues=["possible_support","indirect_only"],
+                         expected=[],via=[[1,4,"b"]])
+        self.meta["supported"] = ["p"]
+        self.row["inventory"] = plan(self.meta)[1]
+        self.row["results"][0]["confidence"] = "high"
+        self.assertEqual(self.fuse()["instance_ids"],["b"])
+        arr = self.arr["instance_masks_packed"]
+        near = np.unpackbits(arr[1],axis=-1,count=65)
+        arr[1] = np.packbits(np.roll(near,-24,axis=-1),axis=-1)
+        result = self.fuse()
+        self.assertEqual(result["instance_ids"],["a","b"])
+        self.assertEqual(result["objects"][0]["support_basis"],"object_contact")
+        self.row["results"][1] = answer("M2","p","","wrong")
+        self.assertEqual(self.fuse()["status"],"NO_KEEP")
+
+    def test_support_rejects_occlusion_background_and_weak_identity(self):
+        self.left["roles"] = ["target","support","environment"]
+        self.row["inventory"] = plan(self.meta)[1]
+        self.assertEqual(self.fuse()["instance_ids"],["b"])
+        self.left["roles"] = ["support","target"]
+        self.row["inventory"] = plan(self.meta)[1]
+        for verdict in ("partial","wrong","uncertain"):
+            self.row["results"][0] = answer("M1","a","a" if verdict=="partial" else "",verdict)
+            self.assertEqual(self.fuse()["instance_ids"],["b"])
+        self.row["results"][0] = answer("M1","a","a")
+        self.left["prompts"][0]["hand_overlap"] = .7
+        self.assertEqual(self.fuse()["instance_ids"],["b"])
+
     def test_unknown_and_ambiguous(self):
         self.row["results"][1] = answer("M2", "p", "", "uncertain")
         self.assertEqual(self.fuse()["tracks"][1]["decision"], "REVIEW")

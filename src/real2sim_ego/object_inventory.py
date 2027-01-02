@@ -1,4 +1,4 @@
-"""P6.2.4.1. Fuse verified identities with NB2 tracks without changing the 3D proxy."""
+"""P6.2.5. Select active objects, transfer endpoints and evidenced interaction supports."""
 from __future__ import annotations
 
 from collections import Counter
@@ -8,11 +8,14 @@ import json
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
+import cv2
 import numpy as np
 
 from .mask_verification import audits, confirmed_transfers, plan
 from .semantics import save
 from .mask_repair import expected_hands, motion_pattern
+
+VERSION = "6.2.5"
 
 
 def read_report(source):
@@ -72,12 +75,14 @@ def _evidence(track, obj, near, indices, target):
     expected = expected_hands(obj["expected"], indices, target)
     hits = near.astype(bool) & target[:, None]
     matched = hits & expected if obj["expected"] else hits
+    pairs = (matched[1:] & matched[:-1]).any(axis=1)
     relation = ("linked" if track.get("linked_to") else
                 "hand_near" if matched.any(axis=1).sum() >= 2 else "unconfirmed")
     return dict(**stats, seed_agreement=track.get("seed_agreement"), interaction=relation,
                 near_frames=dict(zip(("left", "right"), hits.sum(0).tolist())),
                 consistent_frames=dict(zip(("left", "right"), matched.sum(0).tolist())),
                 expected=obj["expected"], matched_frames=int(matched.any(axis=1).sum()),
+                expected_pairs=int(pairs.sum()), expected_frames=int(expected.any(axis=1).sum()),
                 linked_to=track.get("linked_to"), linked_frames=track.get("linked_frames", 0))
 
 
@@ -154,7 +159,8 @@ def _filter_overlap(tracks, masks, target):
     """Recheck rescued proposals that bypassed NB2's SUPPORTED-only deduplication."""
     accepted = []
     bits = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1).sum(1, dtype=np.uint8)
-    for t in sorted(tracks, key=lambda item: item["nb2_status"] != "SUPPORTED"):
+    for t in sorted(tracks, key=lambda item: (item["reason"] == "interaction_support",
+                                               item["nb2_status"] != "SUPPORTED")):
         if t["decision"] != "KEEP":
             continue
         a = masks[t["source_index"]]
@@ -168,6 +174,87 @@ def _filter_overlap(tracks, masks, target):
                 break
         else:
             accepted.append(t)
+
+
+def _support_partner(obj, track, direct, masks, target, indices, width):
+    """Check declared contact with a retained actor in the corresponding phase."""
+    for first, last, partner in obj.get("via", []):
+        other = direct.get(partner)
+        if other is None:
+            continue
+        count = 0
+        for t in np.flatnonzero(target & (indices>=first) & (indices<=last)):
+            a,b = np.unpackbits(masks[[track["source_index"],other["source_index"]],t],
+                                axis=-1,count=width)
+            # Duplicate masks do not corroborate one another.
+            if not a.any() or not b.any() or (a & b).sum() > .5*min(a.sum(),b.sum()):
+                continue
+            radius = max(2,round(min(a.shape)*.01))
+            expanded = cv2.dilate(b,np.ones((2*radius+1,)*2,np.uint8))
+            count += int(np.count_nonzero(a & expanded) >= 3)
+        if count >= 2:
+            return other["source_id"], count
+    return None, 0
+
+
+def _keep_supports(tracks, plans, masks, target, indices, width):
+    """A work surface can be stationary. Require independent identity and interaction evidence."""
+    direct = {t["object_id"]:t for t in tracks if t["decision"]=="KEEP"
+              and t["evidence"]["interaction"]=="hand_near"
+              and not t["evidence"]["linked_to"]}
+    for t in tracks:
+        if t["reason"] != "support_or_incidental":
+            continue
+        obj = plans[t["object_id"]]
+        roles = set(obj["roles"])
+        if "support" not in roles or roles & {"environment","held","tool"}:
+            continue
+        ev, answer = t["evidence"], t["verification"]
+        if (not answer or answer["verdict"]!="match" or answer.get("missing_parts","").strip()
+                or answer["confidence"] not in ("medium","high")):
+            continue
+        # An anonymous proposal requires a high-confidence identity and an
+        # independent semantic localization (including a suppressed duplicate).
+        if t["source_id"] != obj["id"]:
+            if answer["confidence"]!="high":
+                continue
+            agreement = 0.
+            for prompt in obj["prompts"]:
+                at = prompt["t"]
+                if not target[at]:
+                    continue
+                x,y,u,v = prompt["box"]
+                pixels = np.unpackbits(masks[t["source_index"],at],axis=-1,count=width)
+                inside = int(pixels[y:v,x:u].sum())
+                union = int(pixels.sum())+(u-x)*(v-y)-inside
+                agreement = max(agreement, inside/max(1,union))
+            ev["semantic_box_iou"] = agreement
+            if agreement < .15:
+                continue
+        permitted = {"possible_support","weak_review_evidence","indirect_only","no_sustained_hand_evidence"}
+        if (set(t["issues"])-permitted or ev["visible_frames"]<3 or ev["temporal_iou"]<.4
+                or ev["area_jumps"] or ev["hand_overlap"]>=.3 or ev["seed_iou"]<.15):
+            t.update(decision="REVIEW",reason="unreliable_support")
+            continue
+        # Support-specific contact need not follow the user's hand. Ignore
+        # generic proximity outside the predicted hand/time windows.
+        contact = (ev["expected_frames"]>0 and ev["expected_pairs"]>=1
+                   and ev["matched_frames"]>=max(2,.20*ev["expected_frames"]))
+        endpoint = answer.get("transfer_role","none")!="none" and "target" in roles
+        if answer["confidence"]=="medium" and not (
+                endpoint or (ev["seed_agreement"] or 0)>=.5 or ev["expected_pairs"]>=3):
+            continue
+        partner, count = _support_partner(obj,t,direct,masks,target,indices,width)
+        if partner:
+            ev.update(linked_to=partner,linked_frames=count, support_basis="object_contact")
+        elif contact and ("target" in roles or obj["reason"]=="possible_support"):
+            ev.update(support_basis="phase_contact")
+        elif endpoint and max(ev["near_frames"].values())>=max(3,.2*ev["visible_frames"]):
+            ev.update(support_basis="endpoint_proximity")
+        else:
+            continue
+        ev["interaction"] = "interaction_support"
+        t.update(decision="KEEP",reason="interaction_support")
 
 
 def fuse(meta, arrays, row, repair=None):
@@ -220,6 +307,7 @@ def fuse(meta, arrays, row, repair=None):
         masks, near = masks.copy(), near.copy()
         repair(meta, tracks, masks, near, hands, indices, target)
 
+    _keep_supports(tracks, plans, masks, target, indices, meta["width"])
     # Do not assign the same semantic instance to two different 3D inputs.
     claims = Counter(t["object_id"] for t in tracks if t["decision"] == "KEEP")
     for t in tracks:
@@ -227,7 +315,8 @@ def fuse(meta, arrays, row, repair=None):
             t.update(decision="REVIEW", reason="ambiguous_instance")
     _filter_overlap(tracks, masks, target)
     direct = {t["source_id"] for t in tracks
-              if t["decision"] == "KEEP" and not t["evidence"]["linked_to"]}
+              if t["decision"] == "KEEP" and not t["evidence"]["linked_to"]
+              and t["reason"] != "interaction_support"}
     for t in tracks:
         if t["decision"] == "KEEP" and t["evidence"]["linked_to"] not in direct | {None}:
             t.update(decision="REVIEW", reason="missing_interaction_partner")
@@ -235,6 +324,9 @@ def fuse(meta, arrays, row, repair=None):
     kept = [t for t in tracks if t["decision"] == "KEEP"]
     selected = [t["source_index"] for t in kept]
     objects = [dict(id=t["object_id"], **inventory[t["object_id"]], source_id=t["source_id"],
+                    reconstruction_role=("interaction_support" if t["reason"]=="interaction_support" else
+                                         "transfer_endpoint" if t["reason"]=="transfer_endpoint" else "active"),
+                    support_basis=t["evidence"].get("support_basis"),
                     mask_index=i, reason=t["reason"], interaction=t["evidence"]["interaction"],
                     transfer_role=t["evidence"]["transfer_role"],
                     consistent_frames=t["evidence"]["consistent_frames"]) for i, t in enumerate(kept)]
@@ -244,7 +336,8 @@ def fuse(meta, arrays, row, repair=None):
         # through transfer_role to avoid conflicting annotations.
         obj["roles"] = [r for r in obj["roles"] if r not in ("source", "destination")]
     missing = [k for k in inventory if k not in final_ids and plans[k]["status"] == "NO_BOX"]
-    report = dict(version="6.2.4.1", transfers=events, video=meta["video"], audit_sha256=row["audit_sha256"],
+    report = dict(version=VERSION, transfers=events, video=meta["video"], audit_sha256=row["audit_sha256"],
+                  support_only=bool(objects) and all(o["reconstruction_role"]=="interaction_support" for o in objects),
                   semantic_result_id=meta["semantic_result_id"], verification_status=row["status"],
                   model=row.get("model"), width=meta["width"], height=meta["height"], fps=meta["fps"],
                   nb2_primary=meta["primary"], inventory=inventory, tracks=tracks, objects=objects,
@@ -291,7 +384,8 @@ def run(source, verification, out, repair=None):
             archive.writestr("inventory/"+stem+".npz", buffer.getvalue())
             reports.append(report)
         reports.extend(dict(video=k, status="ERROR", error="Missing NB2 audit") for k in pending)
-        summary = dict(version="6.2.4.1", counts=dict(Counter(r["status"] for r in reports)),
+        summary = dict(version=VERSION, counts=dict(Counter(r["status"] for r in reports)),
+                       roles=dict(Counter(o["reconstruction_role"] for r in reports for o in r.get("objects",[]))),
                        repairs=dict(Counter(t["repair"]["status"] for r in reports
                                             for t in r.get("tracks", []) if "repair" in t)),
                        decisions=dict(Counter(t["decision"] for r in reports for t in r.get("tracks", []))),
