@@ -14,6 +14,7 @@ from ..io_schema import load_stage_npz
 from ..scene_assets import VERSION, build_asset
 from ..scene_geometry import VERSION as SCENE_VERSION
 from ..semantics import save
+from ..utils.asset_quality import unavailable
 from ..utils.cloud_preview import BG, PALETTE, _label, _panel
 
 
@@ -38,7 +39,7 @@ def _render(mesh, angle, bounds, width=344, height=212):
 
 
 def _row(i, points, rgb, mesh, info, comparison=None):
-    row = np.full((342,1440,3),BG,np.uint8)
+    row = np.full((395,1440,3),BG,np.uint8)
     title = f"{info['id']}   {info['name'][:32]}    /    {info['kind']}"
     _label(row,title,(18,24),PALETTE[i%len(PALETTE)],.57)
     notes = info["quality_flags"]+info["reasons"]
@@ -61,7 +62,16 @@ def _row(i, points, rgb, mesh, info, comparison=None):
         fit = att.get("main_fit",att["surface_fit"])
         label = f"{att['method']} {fit['coverage']:.1%} / {1000*fit['deviation_m']:.2f} mm"
         color = PALETTE[i%len(PALETTE)] if att["method"]==info.get("selected") else (182,194,208)
-        _label(row,label,(18+282*j,324),color,.45)
+        _label(row,label,(18+470*(j%3),321+23*(j//3)),color,.45)
+    quality = f"Visual   {info['visual_quality']}     /     Collision   {info['collision_quality']}"
+    _label(row,quality,(18,376),PALETTE[i%len(PALETTE)],.5)
+    holes = info.get("openings",{})
+    if holes.get("measurable"):
+        note = (f"Extra openings   {holes['extra']}    /    total {holes['total_fraction']:.2%} of mask"
+                f"    /    largest {holes['largest_mm2']:.2f} mm^2")
+        _label(row,note,(533,376),size=.48)
+    if "continuity_regression" in info["visual_flags"]:
+        _label(row,"Check fragmentation",(727,48),(255,175,76),.47)
     return row
 
 
@@ -98,7 +108,7 @@ def _export(source, out, row):
                     info["file"] = f"local_{i}.ply"
                     archive.writestr(info["file"],mesh.export(file_type="ply"))
             except Exception as exc:
-                info = dict(id=obj["id"],name=obj.get("name",obj["id"]),kind="error",
+                info = dict(id=obj["id"],name=obj.get("name",obj["id"]),kind="error",**unavailable(),
                             quality_flags=obj["quality_flags"],reasons=[f"{type(exc).__name__}: {exc}"[:300]])
                 panel = _row(i,[],[],None,info)
             items.append(info)
@@ -147,6 +157,10 @@ def run(source, out, limit=None):
         objects = [obj for r in results for obj in r.get("objects",[])]
         candidates = [o for o in objects if o.get("geometry_grade")=="mesh_candidate"]
         summary = dict(version=VERSION,scene_version=SCENE_VERSION,clips=results,
+                       visual_counts=dict(Counter(o["visual_quality"] for o in objects)),
+                       collision_counts=dict(Counter(o["collision_quality"] for o in objects)),
+                       visual_flags=dict(Counter(f for o in objects for f in o["visual_flags"])),
+                       collision_flags=dict(Counter(f for o in objects for f in o["collision_flags"])),
                        mesh_candidates=len(candidates),
                        baseline_shells=sum(o.get("baseline_result")=="rigid_shell" for o in candidates),
                        selected_methods=dict(Counter(o["selected"] for o in objects if "selected" in o)),

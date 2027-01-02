@@ -197,6 +197,11 @@ def surfaces(points, colors, labels, pitch, camera, K, mask, rigid):
         limited = strict & ~unsafe
         if limited.any() and not np.array_equal(limited,adaptive):
             yield "conservative", _mesh(points,colors,faces[limited]), 0, 0
+            # Reuse only independently supported triangles on the same
+            # Delaunay tessellation. No cross-component or cross-mask joins.
+            union = limited | adaptive
+            if (limited & ~adaptive).any() and (adaptive & ~limited).any():
+                yield "continuity", _mesh(points,colors,faces[union]), filled, 0
     if adaptive.any():
         yield "adaptive", _mesh(points,colors,faces[adaptive]), filled, 0
     if not rigid:

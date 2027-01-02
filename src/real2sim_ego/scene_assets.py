@@ -1,16 +1,17 @@
 """P6.4. Metric, reference-local meshes and proxies from NB2c observations."""
 from __future__ import annotations
 
-import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 import trimesh
 
+from .utils.asset_quality import (assess_asset, mask_voids, opening_metrics,
+                                  select_geometry, unavailable)
 from .utils.cloud_quality import component_labels
 from .utils.geometry3d import transform_points
 from .utils.surface_repair import boundary_edges, split_regions, surfaces, trim_pinches
 
-VERSION = "6.4.3"
+VERSION = "6.4.4"
 
 
 def _main_patch(mesh):
@@ -122,7 +123,7 @@ def build_asset(data, meta, i, comparison=None):
     info = dict(id=obj["id"],name=obj.get("name",obj["id"]), physical_type=obj["physical_type"],
                 reconstruction_role=obj.get("reconstruction_role","active"),
                 geometry_grade=obj["geometry_grade"],quality_flags=obj["quality_flags"],
-                ref_frame=obj.get("ref_frame"),kind="skipped",reasons=[])
+                ref_frame=obj.get("ref_frame"),kind="skipped",reasons=[],**unavailable())
     if obj["geometry_grade"]=="insufficient" or obj["status"]!="WORLD":
         info["reasons"].append("insufficient_geometry_or_pose")
         return None,info
@@ -176,11 +177,11 @@ def _rank(fit, fraction, pitch, boundary_ratio):
                  .35*(1-fit.get("mask_coverage",1.)))
 
 
-def _topology(mesh, mask_holes):
+def _topology(mesh, mask_holes, openings):
     # A connected orientable patch projected without folds has Euler number
     # 1 - holes. Extruding a spurious hole creates a watertight tunnel.
     holes = max(0,1-int(mesh.euler_number))
-    extra = max(0,holes-mask_holes)
+    extra = openings.get("extra", max(0,holes-mask_holes))
     adjacent = mesh.face_adjacency
     if len(adjacent):
         a,b = mesh.face_normals[adjacent].transpose(1,0,2)
@@ -189,16 +190,21 @@ def _topology(mesh, mask_holes):
         roughness = 0.
     # Bounded penalties. Preserve supported folds and openings even if the
     # object is far from planar or has many real holes.
-    penalty = .12*extra/(extra+2.) + .08*roughness
-    return dict(holes=holes,excess_holes=extra,normal_variation=roughness,penalty=penalty)
+    if openings["measurable"]:
+        extent = min(1.,openings["total_fraction"]/.015 + openings["largest_fraction"]/.005)
+        penalty = .08*extra/(extra+2.) + .14*extent + .08*roughness
+    else:
+        penalty = .22 + .08*roughness
+    return dict(holes=holes,excess_holes=extra,normal_variation=roughness,penalty=penalty,
+                openings=openings)
 
 
 def _select(points, rgb, labels, pitch, camera, K, mask, info, comparison):
     rigid = info["physical_type"]=="rigid"
     eligible = rigid and info["geometry_grade"]=="mesh_candidate"
     tree = cKDTree(points)
-    contours, hierarchy = cv2.findContours(mask.astype(np.uint8),cv2.RETR_CCOMP,cv2.CHAIN_APPROX_SIMPLE)
-    mask_holes = int(np.count_nonzero(hierarchy[0,:,3]>=0)) if contours else 0
+    voids,mask_holes = mask_voids(mask)
+    mask_area = int(mask.sum())
     info["mask_holes"] = mask_holes
     attempts = info["attempts"] = []
     shells, proxies = [], []
@@ -217,7 +223,7 @@ def _select(points, rgb, labels, pitch, camera, K, mask, info, comparison):
             main_fit["mask_coverage"] = _footprint(main,camera,K,mask)
         boundary, _ = boundary_edges(front)
         ratio = len(boundary)/len(front.faces)
-        topology = _topology(main,mask_holes)
+        topology = _topology(main,mask_holes,opening_metrics(main,camera,K,voids,mask_area))
         record = dict(method=name, observed_faces=len(front.faces), main_area_fraction=fraction,
                       cloud_coverage=main_fit["coverage"],proxy_coverage=fit["coverage"],
                       boundary_edges=len(boundary),trimmed_vertices=cuts,restored_faces=filled,
@@ -271,7 +277,7 @@ def _select(points, rgb, labels, pitch, camera, K, mask, info, comparison):
     if not shells and not proxies:
         info["reasons"] += ["sparse_triangles" if attempts else "no_supported_triangles","no_safe_proxy"]
         return None,info
-    _,mesh,chosen,kind = max(shells or proxies,key=lambda c:c[0])
+    _,mesh,chosen,kind = select_geometry(shells,proxies,attempts)
     info.update(kind=kind,selected=chosen["method"],vertices=len(mesh.vertices),
                 faces=len(mesh.faces),watertight=bool(mesh.is_watertight),extent_m=mesh.extents.tolist())
     for key in ("main_area_fraction","cloud_coverage","observed_faces","front_vertices","parts"):
@@ -284,4 +290,5 @@ def _select(points, rgb, labels, pitch, camera, K, mask, info, comparison):
     else:
         info["proxy_coverage"] = chosen["surface_fit"]["coverage"]
         info["reasons"].append(chosen.get("reason","approximate_geometry"))
+    assess_asset(info,chosen,mesh)
     return mesh,info

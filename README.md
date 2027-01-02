@@ -2,19 +2,26 @@
 
 Real2Sim for egocentric RGB manipulation videos. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c → NB2d. NB3–NB4 still require the legacy single-object tabletop geometry.
 
-## P6.4.3 · Local visual meshes, repair and proxies
+## P6.4.4 · Visual quality and collision preflight
+
+The [P6.5 research note](P6_5_shape_completion.md) compares completion models for Kaggle T4 and hand-object video reconstruction. Model testing is a proposed next step.
 
 Run [NB2d](notebooks/nb2d_scene_assets.ipynb) on Kaggle CPU with Internet. Attach the NB2c 6.3.6 output containing both `scene_report.json` and `scene3d/*.npz`. Set `SCENE_IN` to their common parent if auto-discovery finds multiple runs. Earlier NPZs lack the reference silhouette. Reuse NB2b and rerun NB2c with the previous depth cache when upgrading. There is no new checkpoint or API call.
 
 NB2d checks the scene key and instance order, projects the local cloud into its own reference camera and triangulates the visible surface. It filters edges using metric and image distance, the observed mask and component membership. Routing depends on measured geometry, physical type and confidence.
 
-P6.4.3 runs on the same NB2c 6.3.6 files. Each comparison uses the previous triangulation as a control. The alternatives filter risky edges, adapt edge lengths to local sampling and depth gradients, and optionally smooth rigid depth along camera rays. Repairs trim pinched corners and restore small enclosed groups of supported triangles. A missing silhouette region or a depth discontinuity can still separate components. Only existing rigid mesh candidates can become shells. NB2b interaction roles and NB2c grades are unchanged.
+P6.4.4 runs on the same NB2c 6.3.6 files. Each comparison uses the 6.4.2 triangulation as a control. The alternatives filter risky edges, adapt edge lengths to local sampling and depth gradients, and optionally smooth rigid depth along camera rays. Repairs trim pinched corners and restore small enclosed groups of supported triangles. A missing silhouette region or a depth discontinuity can still separate components. Only existing rigid mesh candidates can become shells. NB2b interaction roles and NB2c grades are unchanged.
+
+The continuity alternative combines supported faces on the same triangulation. Selection checks for a drop of more than eight percentage points in main area fraction, main point coverage or main projected coverage. When every safe alternative regresses, the result requires review. For each measurable main patch, `openings` compares inner boundary loops to enclosed voids in the reference mask by position. Areas in mm² are estimates projected at each loop's median depth. A matched opening can be an occlusion.
+
+- `visual_quality` describes the observed geometry. A large unmatched opening (over 0.5% of mask area), cumulative missing area over 1.5%, weak coverage, fragmentation or identity uncertainty can trigger `review`.
+- `collision_quality` screens future collision candidates separately. Proxies, unverified openings and unreliable shells are blocked. A `candidate` still needs collision geometry and physical validation. All objects have `simulation_ready=false`. Missing assets are `unavailable` in both reports.
 
 Inspect `attempts` for each object's measured results and `selected` for the exported method. `main_fit` evaluates the dominant patch and `surface_fit` evaluates all visible patches. The score uses observed point coverage, projected area relative to the reference mask, bidirectional deviation, unsupported area, fragmentation and boundary length in edges relative to face count. The distance is a bounded sample-based comparison to the input cloud. The preview compares original and selected surfaces at the same scale. `baseline_shells` counts the shells the previous algorithm could produce on the current input, and `recovered_shells` counts new successes.
 
 | Output | Interpretation |
 |---|---|
-| `rigid_shell` | A connected measured patch with an estimated thin back along camera rays and side walls at its boundaries. Requires a consistently oriented, closed positive-volume result with sufficient coverage. Ranking penalizes abrupt normal changes and excess openings. Inspect `check_extra_openings` when the shell has more tunnels than the reference mask. |
+| `rigid_shell` | A connected measured patch with an estimated thin back along camera rays and side walls at its boundaries. Requires a consistently oriented, closed positive-volume result with sufficient coverage. Ranking penalizes abrupt normal changes and excess openings. Inspect `check_extra_openings` for openings without mask support. |
 | `surface_proxy` | Open observed triangles, possibly in separate pieces. Includes deformable objects at one instant and rigid objects that fail shell checks. |
 | `primitive_proxy` | Separate boxes, cylinders or varying elliptical cross-sections for rigid parts with weak surface support. Evaluated using deterministic surface samples. |
 | `skipped` / `error` | No supported placement or geometry, or a processing error. Inspect `reasons` and `quality_flags`. |
