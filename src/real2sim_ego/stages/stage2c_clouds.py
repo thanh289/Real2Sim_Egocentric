@@ -15,12 +15,10 @@ import numpy as np
 
 from real2sim_ego.config import load_config
 from real2sim_ego.io_schema import load_stage_npz, save_stage_npz
-from real2sim_ego.scene_geometry import reconstruct
+from real2sim_ego.scene_geometry import VERSION, reconstruct
 from real2sim_ego.semantics import save
 from real2sim_ego.utils.cloud_preview import ply, preview
 from real2sim_ego.utils.video import read_video_frames
-
-VERSION = "6.3.2"
 
 
 class Bundle:
@@ -132,9 +130,9 @@ class DepthProvider:
         return depth, valid, intrinsics
 
 
-def get_depth(provider, frames, idx, row, legacy, cache, key, save_depth):
+def get_depth(provider, frames, idx, row, legacy, cache, key, save_depth, prior=None):
     shape = frames.shape[:3]
-    for path, source in ((legacy, "NB2"), (cache, "cache")):
+    for path, source in ((prior, "prior_cache"), (legacy, "NB2"), (cache, "cache")):
         if path is None or not path.is_file():
             continue
         try:
@@ -163,7 +161,7 @@ def get_depth(provider, frames, idx, row, legacy, cache, key, save_depth):
 
 
 def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_views=5,
-            support=True, save_depth=True, refresh=False):
+            support=True, save_depth=True, refresh=False, prior_dir=None):
     name = row["video"]
     stem = Path(name).stem
     filename = stem+".npz"
@@ -175,12 +173,13 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
     signature = [video_sha, row["width"], row["height"], row["fps"], provider.model_id]
     depth_key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
     legacy = legacy_dir/filename if legacy_dir else None
-    legacy_stamp = None
-    if legacy and legacy.is_file():
-        stat = legacy.stat()
-        legacy_stamp = [str(legacy.resolve()), stat.st_size, stat.st_mtime_ns]
+    prior = prior_dir/filename if prior_dir else None
+    def stamp(file):
+        if file and file.is_file():
+            stat = file.stat()
+            return [str(file.resolve()), stat.st_size, stat.st_mtime_ns]
     key = hashlib.sha256(inv + json.dumps([VERSION, depth_key, max_views, support,
-                                          legacy_stamp]).encode()).hexdigest()
+                                          stamp(legacy), stamp(prior)]).encode()).hexdigest()
     if not refresh and path.is_file() and thumb.is_file():
         try:
             with np.load(path, allow_pickle=False) as data, ZipFile(path) as archive:
@@ -195,7 +194,7 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
             or frames.shape[:3] != excluded.shape):
         raise ValueError("NB0 RGB and NB2 timeline/resolution mismatch")
     depth, valid, K, source = get_depth(provider, frames, idx, row, legacy,
-                                      out/"depth_cache"/filename, depth_key, save_depth)
+                                      out/"depth_cache"/filename, depth_key, save_depth, prior)
     allow_plane = support and original.get("support_hint") != "none_visible"
     arrays, meta = reconstruct(frames, depth, valid, K, masks, excluded, row, idx, target,
                                max_views=max_views, support=allow_plane)
@@ -205,7 +204,7 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
         status = "NO_KEEP"
     elif not len(arrays["xyz_local"]):
         status = "NO_DEPTH"
-    elif (world < len(objects) or meta["trusted_frames"] < .5*meta["target_frames"]
+    elif (world < len(objects) or meta["camera_checks"]["usable_frames"] < .5*meta["target_frames"]
           or any(not o["in_snapshot"] or o["quality"] == "limited" for o in objects)):
         status = "PARTIAL"
     else:
@@ -223,13 +222,17 @@ def process(row, inventory, audit, videos, out, provider, legacy_dir=None, max_v
 
 def run(videos, source, inventory_path, out, device="cuda:0", legacy_dir=None,
         limit=None, max_views=5, support=True, save_depth=True, refresh=False,
-        shards=1, shard=0, provider=None):
+        shards=1, shard=0, provider=None, prior_dir=None):
     if not (0 <= shard < shards and 1 <= max_views <= 12 and (limit is None or limit>0)):
         raise ValueError("Invalid shard, view budget or limit")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     inventory, audit = Bundle(inventory_path,"inventory"), Bundle(source,"audit")
     rows = inventory.rows(limit)[shard::shards]
+    if prior_dir is not None:
+        prior_dir = Path(prior_dir)
+        if not any(prior_dir.glob("*.npz")):
+            raise ValueError("DEPTH_CACHE_IN must point to an NB2c depth_cache folder with NPZ files")
     if legacy_dir is None and audit.path.is_dir():
         legacy_dir = audit.root.parent
     if provider is None:
@@ -246,7 +249,7 @@ def run(videos, source, inventory_path, out, device="cuda:0", legacy_dir=None,
             else:
                 result.update(process(row, inventory, audit, Path(videos), out, provider,
                                       Path(legacy_dir) if legacy_dir else None, max_views,
-                                      support, save_depth, refresh))
+                                      support, save_depth, refresh, prior_dir))
         except Exception as exc:
             result.update(status="ERROR", error=f"{type(exc).__name__}: {exc}"[:500])
         result["seconds"] = round(time.monotonic()-start,3)
@@ -274,7 +277,12 @@ def finish(out, inventory_path, shards=1, limit=None, export_ply=True):
             raise ValueError("Missing or stale worker report")
         results.extend(actual)
     results.sort(key=lambda r:r["video"])
-    summary = dict(version=VERSION, counts=dict(Counter(r["status"] for r in results)),
+    objects = [o for r in results for o in r.get("objects",[])]
+    summary = dict(version=VERSION, quality_counts=dict(Counter(o["quality"] for o in objects)),
+                   quality_flags=dict(Counter(flag for o in objects for flag in o["quality_flags"])),
+                   fusion_counts=dict(Counter(o["fusion"]["decision"] for o in objects if "fusion" in o)),
+                   support_count=sum(len(r.get("support_planes",[])) for r in results),
+                   counts=dict(Counter(r["status"] for r in results)),
                    depth_sources=dict(Counter(r["depth_source"] for r in results if "depth_source" in r)),
                    clips=results)
     save(out/"scene_report.json", summary)
@@ -303,6 +311,7 @@ def main():
     for name in ("videos","source","inventory_path","out"):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--legacy_dir", type=Path)
+    parser.add_argument("--prior_dir", type=Path)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max_views", type=int, default=5)
     parser.add_argument("--limit", type=int)

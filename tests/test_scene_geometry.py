@@ -14,9 +14,11 @@ import cv2
 import numpy as np
 
 from real2sim_ego.io_schema import save_stage_npz, load_stage_npz
-from real2sim_ego.scene_geometry import reconstruct
+from real2sim_ego.scene_geometry import reconstruct, _align
 from real2sim_ego.stages import stage2c_clouds as stage
-from real2sim_ego.utils.cloud_registration import register
+from real2sim_ego.utils.cloud_registration import register, keyframes
+from real2sim_ego.utils.cloud_quality import density_filter, fuse
+from real2sim_ego.utils.scene_checks import check_camera
 
 
 def example():
@@ -45,7 +47,11 @@ class GeometryTest(unittest.TestCase):
         arr, meta = reconstruct(*args)
         self.assertIsNone(meta["support_plane"])
         self.assertEqual(meta["trusted_frames"],5)
-        self.assertGreater(meta["objects"][0]["fused_views"],1)
+        rigid = meta["objects"][0]
+        self.assertGreater(rigid["aligned_views"],1)
+        # Identical images provide no additional surface evidence.
+        self.assertEqual(rigid["fused_views"],1)
+        self.assertEqual(rigid["fusion"]["decision"],"no_useful_views")
         self.assertEqual(meta["objects"][1]["fused_views"],1)
         self.assertEqual(set(arr["scene_labels"]),{-1,0,1})
         self.assertNotIn(meta["anchor_index"], (0,6))
@@ -105,6 +111,25 @@ class GeometryTest(unittest.TestCase):
         T, info = register(view(5),view(0))
         self.assertEqual(info["reason"],"accepted")
         np.testing.assert_allclose(T[:3,3],[-.02,0.,0.],atol=.002)
+        T, info = register(view(60),view(0),[view(dx) for dx in (48,36,24,12)])
+        self.assertEqual(info["reason"],"accepted")
+        np.testing.assert_allclose(T[:3,3],[-.24,0.,0.],atol=.002)
+
+    def test_wide_flat_surface_is_connected_after_subsampling(self):
+        h,w = 576,768
+        mask = np.zeros((1,1,h,w),bool)
+        mask[0,0,160:460,40:400] = True
+        K = np.array([[[600.,0,w/2],[0,600.,h/2],[0,0,1]]])
+        depth = np.ones((1,h,w),np.float16)
+        depth[mask[0]] = .8
+        meta = dict(video="plane.mp4",objects=[dict(id="x",physical_type="rigid")])
+        arr,report = reconstruct(np.zeros((1,h,w,3),np.uint8),depth,depth>0,K,mask,
+                                 np.zeros_like(depth,bool),meta,np.array([0]),np.array([True]))
+        obj = report["objects"][0]
+        self.assertEqual(obj["quality_flags"],[])
+        self.assertGreater(obj["surface"]["largest_fraction"],.99)
+        self.assertGreater(obj["surface"]["coverage"],.98)
+        self.assertLessEqual(len(arr["xyz_local"]),12000)
 
     def test_depth_drift_and_rejection(self):
         args = example()
@@ -125,6 +150,108 @@ class GeometryTest(unittest.TestCase):
         self.assertEqual(meta["objects"],[])
         self.assertEqual(arr["offsets"].tolist(),[0])
         self.assertEqual(set(arr["scene_labels"]),{-1})
+
+    def test_multiple_local_surfaces(self):
+        args = example()
+        depth = args[1]
+        depth[:,:,150:] = 1.3
+        depth[:,65:125,62:122] = np.linspace(.90,1.,60)[None,:,None]
+        depth[:,65:125,175:230] = np.linspace(1.17,1.3,60)[None,:,None]
+        _,meta = reconstruct(*args,max_views=1)
+        self.assertEqual(len(meta["support_planes"]),2)
+        self.assertCountEqual([p["near_ids"] for p in meta["support_planes"]],[["a"],["b"]])
+        self.assertTrue(all(0 < p["confidence"] <= 1 for p in meta["support_planes"]))
+        json.dumps(meta,allow_nan=False)
+        # One instant of near-contact must not produce a support constraint.
+        depth[2:,65:125,62:122] = .72
+        _,meta = reconstruct(*args,max_views=1)
+        self.assertEqual([p["near_ids"] for p in meta["support_planes"]],[["b"]])
+
+    def test_fragmentation_and_occlusion_are_local(self):
+        args = example()
+        args[4][0,:,:,80:104] = False
+        args[5][:,65:125,80:104] = True
+        arr, meta = reconstruct(*args, max_views=1)
+        a,b = meta["objects"]
+        self.assertEqual(a["quality"], "limited")
+        self.assertIn("fragmented",a["quality_flags"])
+        self.assertIn("possible_occlusion",a["quality_flags"])
+        self.assertGreater(a["point_count"],100)
+        self.assertEqual(b["quality"],"single_view")
+        self.assertEqual(b["quality_flags"],[])
+        self.assertTrue(np.all(np.diff(arr["offsets"])>0))
+
+    def test_consistency_only_for_rigid_objects(self):
+        args = example()
+        for i in (0,1):
+            args[4][i,2:4,:95,:] = False
+            args[4][i,2:4,100:,:] = False
+        _, meta = reconstruct(*args,max_views=1)
+        a,b = meta["objects"]
+        self.assertIn("unstable_visible_size",a["quality_flags"])
+        self.assertNotIn("unstable_visible_size",b["quality_flags"])
+
+    def test_background_conflict_and_real_motion(self):
+        _,depth,valid,K,_,blocked,_,idx,target = example()
+        depth[:] = 1.
+        poses = np.tile(np.eye(4),(7,1,1))
+        poses[3,0,3] = .06
+        geom = dict(T_world_from_cam=poses,intrinsics_px=K,camera_valid=np.ones(7,bool),
+                    depth_residual=np.zeros(7))
+        checks = check_camera(geom,depth,valid,blocked,target,1,idx)
+        self.assertIn(int(idx[3]),checks["spike_frames"])
+        self.assertFalse(checks["suspect_frames"])
+        depth[3] = 1.2
+        checks = check_camera(geom,depth,valid,blocked,target,1,idx)
+        self.assertEqual([int(idx[3])],checks["suspect_frames"])
+        self.assertFalse(geom["fusion_valid"][3])
+        self.assertTrue(geom["camera_valid"][3])
+
+    def test_keyframe_quality_and_direction(self):
+        scores = np.array([1.,.99,.94,.1,.98])
+        centers = np.tile([0.,0.,1.],(5,1))
+        poses = np.tile(np.eye(4),(5,1,1))
+        poses[2,0,3] = .4
+        views = keyframes(np.arange(5),0,scores,centers,poses,3)
+        self.assertEqual(views,[2,4])
+
+    def test_retry_chain_and_gap(self):
+        frames,depth,valid,_,masks,_,_,idx,_ = example()
+        src, dst = dict(t=5),dict(t=1)
+        usable = np.ones(7,bool)
+        with patch("real2sim_ego.scene_geometry.register",side_effect=[
+                (None,dict(reason="few_matches")), (np.eye(4),dict(reason="accepted")),
+                (None,dict(reason="few_matches"))]) as matcher:
+            T, info = _align(src,dst,masks[0],frames,valid,depth,usable,idx)
+            np.testing.assert_allclose(T,np.eye(4))
+            self.assertEqual(info["via"],[8,6,4])
+            usable[3] = False
+            T,info = _align(src,dst,masks[0],frames,valid,depth,usable,idx)
+            self.assertIsNone(T)
+            self.assertEqual(matcher.call_count,3)
+
+    def test_isolated_outliers_and_surface_gain(self):
+        grid = np.mgrid[-20:20,-20:20].reshape(2,-1).T
+        pts = np.column_stack([grid*.002,np.ones(len(grid))])
+        noisy = np.vstack([pts,[.1,.15,1.5]])
+        keep = density_filter(noisy,.002)
+        self.assertTrue(keep[:-1].all())
+        self.assertFalse(keep[-1])
+        mask = np.zeros((60,60),bool)
+        mask[10:50,10:50] = True
+        base = pts.copy()
+        base[::2,2] += .003
+        rgb = np.zeros_like(pts,dtype=np.uint8)
+        ref = dict(points=base,rgb=rgb,t=0,pose=np.eye(4),mask=mask,target_mask=mask,
+                   K=np.array([[500.,0.,30],[0.,500.,30],[0.,0.,1.]]),depth=np.ones_like(mask,float))
+        aligned = [(t,pts,rgb,dict(tolerance_m=.01)) for t in (1,2)]
+        xyz,color,report = fuse(ref,aligned,np.zeros(3),.004)
+        self.assertEqual(report["decision"],"fused")
+        self.assertLess(report["validation"]["fused_m"],report["validation"]["single_m"])
+        self.assertEqual(len(color),len(xyz))
+        bad = [(1,pts+[0,0,.1],rgb,dict(tolerance_m=.01))]
+        _,_,report = fuse(ref,bad,np.zeros(3),.004)
+        self.assertEqual(report["used_frames"],[0])
 
     def test_depth_provider_without_table_or_primary(self):
         import torch
@@ -231,6 +358,9 @@ class BatchTest(unittest.TestCase):
                 self.assertIn("clip.jpg",z.namelist())
             save_stage_npz(root/"clip.npz",dict(**timeline,depth_maps=depth,intrinsics_px=K,
                             valid_depth_masks=np.packbits(valid,axis=-1)),dict(multi_object=meta))
+            prior = root/"prior"
+            (out/"depth_cache").rename(prior)
+            self.assertEqual(run(prior_dir=prior)["depth_source"],"prior_cache")
             self.assertEqual(run(legacy_dir=root)["depth_source"],"NB2")
             audit.write_bytes(b"wrong")
             row = stage.run(root,root,root/"inv.zip",out,device="cpu",provider=provider)[0]

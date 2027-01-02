@@ -13,36 +13,75 @@ def subset(n, limit):
     return np.linspace(0, n-1, min(n, limit), dtype=int)
 
 
+def pixel_subset(x, y, limit):
+    """Sample by 2D cell. Fixed row-major strides can alias a surface into stripes."""
+    if len(x) <= limit:
+        return np.arange(len(x))
+    step = np.sqrt(len(x)/limit)
+    cols = int(x.max()/step)+1
+    cell = (y/step).astype(int)*cols + (x/step).astype(int)
+    _, ids = np.unique(cell, return_index=True)
+    if len(ids) <= limit:
+        return ids
+    # Remove overflow without dropping every nth column.
+    return ids[np.random.default_rng(0).choice(len(ids),limit,replace=False)]
+
+
 def voxelize(points, rgb, size, limit):
     # Average samples inside a voxel, then bound the exported cloud.
     _, inv = np.unique(np.floor(points / size).astype(np.int32), axis=0, return_inverse=True)
     inv = inv.ravel()
     counts = np.bincount(inv)
-    keep = subset(len(counts), limit)
+    keep = (np.random.default_rng(0).choice(len(counts),limit,replace=False)
+            if len(counts)>limit else np.arange(len(counts)))
     def mean(values):
         return np.stack([np.bincount(inv, weights=v)[keep] / counts[keep] for v in values.T], axis=1)
     return mean(points).astype(np.float32), np.rint(mean(rgb)).astype(np.uint8)
 
 
-def correspondences(a, b):
-    """Forward-backward Lucas-Kanade within both masks; no centroid-only guesses."""
+def keyframes(times, ref_t, scores, centers, poses, budget):
+    """Greedy quality and diversity using sightlines, displacement and elapsed time."""
+    times = np.asarray(times)
+    if len(times) < 2 or budget <= 1:
+        return []
+    rays = centers[times] - poses[times,:3,3]
+    rays /= np.maximum(1e-6, np.linalg.norm(rays,axis=1,keepdims=True))
+    selected = [int(np.flatnonzero(times == ref_t)[0])]
+    novelty = np.ones(len(times))
+    for _ in range(min(len(times),budget)-1):
+        j = selected[-1]
+        angle = np.linalg.norm(rays-rays[j],axis=1)
+        motion = np.linalg.norm(centers[times]-centers[times[j]],axis=1)
+        dt = abs(times-times[j])/max(1,np.ptp(times))
+        novelty = np.minimum(novelty, .45*np.minimum(1,angle/.18) +
+                             .25*np.minimum(1,motion/.12) + .30*dt)
+        utility = scores[times]*(.55+.45*novelty)
+        utility[selected] = -1
+        selected.append(int(utility.argmax()))
+    return [int(times[j]) for j in selected[1:]]
+
+
+def correspondences(a, b, via=()):
+    """Maintain the same tracks through every hop, with endpoint RANSAC in 3D."""
     uv = cv2.goodFeaturesToTrack(a["gray"], 240, .006, 4, mask=a["mask"].astype(np.uint8))
     if uv is None or len(uv) < 8:
         return None
-    p = uv[:, 0]
-    q, ok, _ = cv2.calcOpticalFlowPyrLK(a["gray"], b["gray"], p, None, winSize=(21, 21))
-    rev, back, _ = cv2.calcOpticalFlowPyrLK(b["gray"], a["gray"], q, None, winSize=(21, 21))
-    h, w = b["gray"].shape
-    valid = (ok[:, 0] > 0) & (back[:, 0] > 0) & (np.linalg.norm(rev-p, axis=1) < 1.5)
-    valid &= np.isfinite(q).all(1)
-    x, y = np.rint(np.nan_to_num(q)).astype(int).T
-    valid &= (x >= 0) & (x < w) & (y >= 0) & (y < h)
-    valid &= b["mask"][y.clip(0,h-1), x.clip(0,w-1)]
-    if valid.sum() < 8:
-        return None
-    def xyz(view, pixels):
-        return lift(pixels[valid], view["depth"], view["K"], view["pose"])
-    return xyz(a, p), xyz(b, q), q[valid]
+    start = p = uv[:,0]
+    prev = a
+    for dest in (*via,b):
+        q, ok, _ = cv2.calcOpticalFlowPyrLK(prev["gray"], dest["gray"], p, None, winSize=(21,21))
+        rev, back, _ = cv2.calcOpticalFlowPyrLK(dest["gray"], prev["gray"], q, None, winSize=(21,21))
+        h,w = dest["mask"].shape
+        valid = (ok[:,0]>0) & (back[:,0]>0) & (np.linalg.norm(rev-p, axis=1)<1.5)
+        valid &= np.isfinite(q).all(1)
+        x,y = np.rint(np.nan_to_num(q)).astype(int).T
+        valid &= (x>=0) & (x<w) & (y>=0) & (y<h)
+        valid &= dest["mask"][y.clip(0,h-1), x.clip(0,w-1)]
+        if valid.sum() < 8:
+            return None
+        start, p, prev = start[valid], q[valid], dest
+    return (lift(start, a["depth"], a["K"], a["pose"]),
+            lift(p, b["depth"], b["K"], b["pose"]), p)
 
 
 def _icp(src, dst, initial, tolerance):
@@ -68,9 +107,9 @@ def _icp(src, dst, initial, tolerance):
     return best
 
 
-def register(src, ref):
+def register(src, ref, via=()):
     """Return source-world -> reference-world transform and rejection diagnostics."""
-    matches = correspondences(src, ref)
+    matches = correspondences(src, ref, via)
     if matches is None:
         return None, dict(reason="few_matches")
     p, q, uv = matches

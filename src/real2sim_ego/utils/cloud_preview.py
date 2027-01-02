@@ -36,8 +36,9 @@ def preview(frame, masks, data, meta):
     canvas = np.full((380+188*count, 1110, 3), BG, np.uint8)
     anchor = meta["anchor_index"]
     _label(canvas, f"{meta['video']}    /    frame {meta['anchor_frame']}", (22,30), size=.62)
-    _label(canvas, f"Camera  {meta['trusted_frames']}/{meta['target_frames']}     "
-                   f"Support  {'candidate' if meta['support_plane'] else 'none'}", (677,30))
+    usable = meta["camera_checks"]["usable_frames"]
+    _label(canvas, f"Camera usable  {usable}/{meta['target_frames']}     "
+                   f"Support candidates  {len(meta['support_planes'])}", (620,30))
     left = frame.copy()
     for i, m in enumerate(masks[:,anchor]):
         contours = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
@@ -59,15 +60,21 @@ def preview(frame, masks, data, meta):
         color = PALETTE[i%len(PALETTE)]
         cv2.line(canvas,(20,y),(1090,y),(51,65,80),1)
         _label(canvas, f"{obj['id']} / {obj['name'][:36]}", (22,y+36), color,.56)
-        _label(canvas, f"{obj['physical_type']}    {obj['status']}", (22,y+65))
+        _label(canvas, f"{obj['physical_type']}    {obj['status']}    {obj['quality']}",
+               (22,y+62), (255,175,76) if obj["quality_flags"] else WHITE)
         if obj["status"] == "NO_DEPTH":
             continue
-        _label(canvas, f"Frame {obj['ref_frame']}    {obj['point_count']} points    "
-                       f"{obj['fused_views']} view(s)", (22,y+96))
+        _label(canvas, f"Frame {obj['ref_frame']}    {obj['point_count']} pts    "
+                       f"Used {obj['fused_views']}/{obj['aligned_views']} aligned", (22,y+88))
         dims = " x ".join(f"{d*100:.1f}" for d in obj["observed_extent_m"])
-        _label(canvas, f"Visible span  {dims} cm", (22,y+126))
-        if not obj["in_snapshot"]:
-            _label(canvas, "Absent from anchor snapshot", (22,y+154), color)
+        _label(canvas, f"Visible span  {dims} cm", (22,y+114))
+        surface = obj["surface"]
+        support = meta["support_checks"].get(obj["id"],{}).get("confidence")
+        plane = f"   Support {support:.2f}" if support is not None else ""
+        _label(canvas, f"Coverage {surface['coverage']:.0%}   Largest {surface['largest_fraction']:.0%}{plane}",
+               (22,y+138), size=.47)
+        notes = (["off anchor"] if not obj["in_snapshot"] else []) + obj["quality_flags"]
+        _label(canvas, (", ".join(notes) or obj["fusion"]["decision"])[:52], (22,y+162), color, .46)
         a, b = data["offsets"][i:i+2]
         xyz, rgb = data["xyz_local"][a:b], data["rgb"][a:b]
         for x, angle in [(475,0),(793,55)]:

@@ -2,15 +2,17 @@
 
 Real2Sim for egocentric RGB manipulation videos. NB2c reconstructs multi-object point clouds in an estimated metric camera frame. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c. NB3–NB4 still require the legacy single-object tabletop geometry.
 
-## P6.3.1 and P6.3.2 · Scene geometry and object clouds
+## P6.3.3 and P6.3.4 · Scene geometry and object clouds
 
 Run [NB2c](notebooks/nb2c_scene_clouds.ipynb) after NB2b on a private Kaggle notebook with Internet and one or two T4s. No API key is needed. Use the same NB0 `target_clips/`, NB2 `stage2/audit/*.npz` or `stage2_diagnostics.zip`, and NB2b `object_inventory.zip` or its extracted directory. Keep the original audit intact. The inventory binds masks to the audit via SHA-256. Diagnostics JPEGs or a report alone cannot replace those inputs.
 
 For a completed batch, run NB2c directly. A full stage2 directory from an older batch enables reuse of matching depth maps and intrinsics. NB2c ignores the legacy table coordinates, runs MoGe-2 once per missing depth frame and optionally caches new depth. For new batches, [NB2](notebooks/nb2_stage2_sam2.ipynb) installs SAM 2 and produces 2D tracks. NB2c handles all depth inference.
 
-The anchor is a TARGET frame selected for object visibility and background features. Each object's best frame may differ. Forward and reverse background feature tracking, PnP RANSAC and static landmark depth checks estimate camera motion relative to the anchor. Failed poses are NaN. A background plane is reported only as a bounded candidate when nearby objects provide repeated geometric support. It never establishes gravity or shifts the coordinate origin.
+The anchor is a TARGET frame selected for object visibility and background features. Each object's best frame may differ. Forward and reverse background feature tracking, PnP RANSAC and static landmark depth checks estimate camera motion relative to the anchor. Failed poses are NaN. Local RANSAC fits the background surrounding each object. It requires near-contact and protrusion in at least three geometrically consistent views. Adjacent coplanar candidates can share a patch. It never establishes gravity or shifts the coordinate origin.
 
-Rigid tracks attempt forward/backward optical flow, Kabsch RANSAC and trimmed point-to-point ICP using SciPy cKDTree. Registration requires spatially distributed inliers, surface overlap and silhouette consistency. Nonrigid objects and failed alignments retain individual observations. No hidden surfaces, closed meshes, collision shapes or full 6DoF trajectories are inferred here.
+To rerun a batch on Kaggle, set `DEPTH_CACHE_IN` to the previous NB2c `depth_cache/` directory if available. Matching video SHA-256, model configuration, dimensions, fps and frame indices enable read-only reuse. The new geometry version invalidates older scene results. `REFRESH` recomputes geometry while retaining valid depth.
+
+Rigid tracks choose views by quality, sightline, motion and temporal diversity. They attempt forward/backward optical flow (including bounded intermediate retries), Kabsch RANSAC and trimmed point-to-point ICP using SciPy cKDTree. Registration requires spatially distributed inliers, surface overlap and silhouette consistency. The local cloud filters isolated points by neighborhood density and inconsistent samples by distance and projected depth. NB2c compares silhouette coverage, fragmentation and depth scatter to the reference. When two or more additional views qualify it also tests held-out surface distances. A redundant or regressive result falls back to the reference. Nonrigid objects and failed alignments retain individual observations. No hidden surfaces, closed meshes, collision shapes or full 6DoF trajectories are inferred here.
 
 ### Output contract
 
@@ -20,10 +22,13 @@ Rigid tracks attempt forward/backward optical flow, Kabsch RANSAC and trimmed po
 |---|---|
 | `scene_xyz`, `scene_rgb`, `scene_labels` | Simultaneous anchor snapshot. Label -1 is background. Other labels index `instance_ids`. Ambiguous overlap pixels are excluded. |
 | `orig_frame_indices`, `target_mask`, `intrinsics_px`, `T_world_from_cam`, `camera_valid` | Original video timeline, shared intrinsics, camera-to-world transforms and pose validity. `depth_scale` is the correction applied to input depth. |
+| `camera_suspect`, `fusion_valid`, `background_residual`, `camera_jitter_m`, `camera_jitter_deg` | Neighboring background depth disagreement and camera midpoint deviations. Spikes alone do not invalidate a pose. Use fusion_valid on TARGET frames for alignment and support. |
 | `samples_cam`, `samples_rgb`, `sample_counts` | Per-object, per-frame observations. Take the first `sample_counts[i,t]` rows. Up to 512 samples per observation, including unlocalized views. |
 | `xyz_local`, `rgb`, `offsets` | Slice `offsets[i]:offsets[i+1]` for object i. The origin is its reference surface median. Axes follow world or the isolated camera. |
 | `T_world_from_local`, `T_ref_world_from_world` | Object reference placement and sparse transforms aligning accepted frames into the object's reference instant. Different reference instants must not be treated as simultaneous. |
 | `observed_centers_world`, `view_scores` | Visible-surface medians for localized views and relative reference selection scores. Centers are not centers of mass. |
+
+The JSON report distinguishes `aligned_views` from `fused_views`. Both include the reference. `fusion.used_frames` uses original frame indices. `surface` and `quality_flags` describe individual objects, including fragmentation, coverage and changes of visible size. The anchor snapshot and per-frame samples are observations. Only the local object cloud uses the final fusion decision. `support_planes` contains bounded candidates with near_ids. Their heuristic confidence is the mean local inlier fraction times the fraction of checked frames in agreement. The first candidate remains available as `support_plane` for compatibility. See `support_checks` for negative evidence.
 
 WORLD indicates a localized object, CAMERA_ONLY an isolated observation and NO_DEPTH insufficient samples. A clip may be PARTIAL even when it has usable objects. NO_KEEP preserves the upstream empty selection. Quality labels and geometric thresholds are provisional. Inspect the anchor, trusted frame fraction, observed spans, registration errors and depth scale range. Use the current report to select outputs, especially after changing the clip limit.
 
