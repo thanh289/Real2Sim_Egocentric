@@ -25,14 +25,86 @@ def project(xyz, local_to_cam, K, shape):
 
 
 def square_crop(rgb, mask, side=512):
-    """Keep the full silhouette, including disconnected visible parts, and no hand RGB."""
+    """Resample premultiplied color to avoid bleeding occluders across edges."""
     x,y,w,h = cv2.boundingRect(mask.astype(np.uint8))
     if not w or not h:
         raise ValueError("Empty object crop")
+    roi = np.s_[y:y+h,x:x+w]
+    alpha = mask[roi].astype(np.float32)
+    rgba = np.dstack((rgb[roi]*alpha[...,None],alpha))
     scale = side*.85/max(w,h)
-    M = np.array([[scale,0,side/2-scale*(x+w/2)], [0,scale,side/2-scale*(y+h/2)]])
-    rgba = np.dstack((rgb*mask[...,None],mask.astype(np.uint8)*255))
-    return cv2.warpAffine(rgba,M,(side,side),flags=cv2.INTER_NEAREST)
+    size = max(1,round(w*scale)),max(1,round(h*scale))
+    if scale>1:
+        # Include transparent pixels beyond the tight bounding rectangle.
+        M = np.array([[scale,0,(side-1-scale*(w-1))/2],[0,scale,(side-1-scale*(h-1))/2]])
+        size = (side,side)
+        tile = cv2.warpAffine(rgba,M,size,flags=cv2.INTER_LINEAR)
+    else:
+        tile = cv2.resize(rgba,size,interpolation=cv2.INTER_AREA)
+    tile[:,:,:3] /= np.maximum(tile[:,:,3:],1e-6)
+    tile[:,:,3] *= 255
+    result = np.zeros((side,side,4),np.uint8)
+    left,top = (side-size[0])//2,(side-size[1])//2
+    result[top:top+size[1],left:left+size[0]] = np.clip(tile.round(),0,255).astype(np.uint8)
+    return result
+
+
+def _crop_quality(image, mask, hidden):
+    x,y,w,h = cv2.boundingRect(mask.astype(np.uint8))
+    if not w or not h:
+        return 0.
+    roi = np.s_[y:y+h,x:x+w]
+    region = mask[roi].astype(np.uint8)
+    hull = np.zeros_like(region)
+    cv2.fillConvexPoly(hull,cv2.convexHull(cv2.findNonZero(region)),1)
+    occluded = (hull & hidden[roi]).sum()/max(hull.sum(),1)
+    _,_,stats,_ = cv2.connectedComponentsWithStats(region)
+    coherence = stats[1:,cv2.CC_STAT_AREA].max()/region.sum()
+    interior = cv2.erode(region,np.ones((3,3),np.uint8)).astype(bool)
+    gray = cv2.cvtColor(image[roi],cv2.COLOR_RGB2GRAY)
+    sharp = np.abs(cv2.Laplacian(gray,cv2.CV_32F))[interior]
+    detail = min(1.,sharp.mean()/25.) if len(sharp) else 0.
+    clipped = x==0 or y==0 or x+w==mask.shape[1] or y+h==mask.shape[0]
+    return float(np.sqrt(region.sum())*(.6+.4*coherence)*(1-.65*occluded)
+                 *(.8+.2*detail)*(.70 if clipped else 1.))
+
+
+def native_crops(video, jobs):
+    """Decode only requested original RGB frames, at most one full frame in memory."""
+    if not jobs:
+        return
+    cap = cv2.VideoCapture(str(video))
+    try:
+        for n in range(max(jobs)+1):
+            if not cap.grab():
+                break
+            if n not in jobs:
+                continue
+            ok,frame = cap.retrieve()
+            if not ok:
+                continue
+            rgb = cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+            h,w = rgb.shape[:2]
+            for path,mask,item,recovered,colors in jobs[n]:
+                if h<=mask.shape[0] or w<=mask.shape[1]:
+                    continue
+                alpha = cv2.resize(mask.astype(np.uint8),(w,h),interpolation=cv2.INTER_NEAREST)
+                if len(colors):
+                    # Never copy reference-hand pixels into reprojected regions.
+                    fill = cv2.resize(recovered.astype(np.uint8),(w,h),interpolation=cv2.INTER_NEAREST)
+                    source = np.zeros((*recovered.shape,3),np.uint8)
+                    source[recovered] = colors
+                    image = rgb.copy()
+                    other = cv2.resize(source,(w,h),interpolation=cv2.INTER_NEAREST)
+                    image[fill>0] = other[fill>0]
+                else:
+                    image = rgb
+                crop = square_crop(image,alpha)
+                if cv2.imwrite(str(path),cv2.cvtColor(crop,cv2.COLOR_RGBA2BGRA)):
+                    item["crop_source"] = "native_composite" if len(colors) else "native_rgb"
+                    item["crop_resolution"] = [w,h]
+    finally:
+        cap.release()
 
 
 def _views(data, i, ref):
@@ -46,7 +118,7 @@ def _views(data, i, ref):
             for t in np.flatnonzero(usable)}
 
 
-def recover(data, meta, i, frames, masks, hands, depth=None):
+def recover(data, meta, i, frames, masks, hands, depth=None, native_jobs=None, crop_path=None):
     """Reproject observed points under occluders. Never fill ordinary background.
 
     Depth, when available, must already be corrected by NB2c depth_scale.
@@ -132,14 +204,30 @@ def recover(data, meta, i, frames, masks, hands, depth=None):
         recovered[v[ids],u[ids]] = True
         image[v[ids],u[ids]] = color
     mask = base | recovered
+    # Choose only among registered views. Cap the effect of apparent area
+    # changes with the track consistency scores already computed by NB2c.
+    scores = {t:_crop_quality(image if t==ref else frames[t],
+                              mask if t==ref else visible[t],hidden[t])
+              *(.5+.5*float(data["view_scores"][i,t])) for t in views}
+    best = max(scores,key=scores.get)
+    if scores[ref]>=.95*scores[best]:
+        best = ref
+    crop_mask = mask if best==ref else visible[best]
+    composite = best==ref and len(extra)>0
     result = dict(views=[int(data["orig_frame_indices"][t]) for t in views],
+                  crop_frame=int(data["orig_frame_indices"][best]),crop_pixels=int(crop_mask.sum()),
+                  crop_source="reprojected" if composite else "sampled_rgb",
+                  crop_resolution=list(shape[::-1]),
                   visible_px=int(base.sum()),added_px=len(extra),
                   depth_source="cache" if depth is not None else "samples_cam")
     measurement = dict(xyz=xyz,rgb=rgb,extra=extra,extra_rgb=color,mask=mask,
                        recovered=recovered,cam=views[ref],K=K[ref],hidden=hidden[ref],
                        pitch=pitch,source_frames=data["orig_frame_indices"][times])
     result["contributors"] = np.unique(measurement["source_frames"]).tolist()
-    return measurement,result,square_crop(image,mask)
+    if native_jobs is not None:
+        native_jobs.setdefault(result["crop_frame"],[]).append(
+            (crop_path,crop_mask.copy(),recovered,image[recovered] if composite else []))
+    return measurement,result,square_crop(image if composite else frames[best],crop_mask)
 
 
 def observed_mesh(data, meta, i, m):
@@ -151,7 +239,20 @@ def observed_mesh(data, meta, i, m):
     patch = dict(data,offsets=[0,len(xyz)],xyz_local=xyz,rgb=rgb,
                  ref_masks_packed=np.packbits(m["mask"][None],axis=-1),
                  T_world_from_local=data["T_world_from_local"][i:i+1])
-    return build_asset(patch,dict(meta,objects=[obj]),0)
+    mesh,info = build_asset(patch,dict(meta,objects=[obj]),0)
+    # A closed shell retains only the largest component. Compare with a
+    # full visual surface so measured islands can survive without bridges.
+    if info["kind"]=="rigid_shell" and len(m["extra"]):
+        fit = compare_surface(mesh,m)
+        if fit["added_coverage"]<.95:
+            alt,other = build_asset(patch,dict(meta,objects=[dict(obj,geometry_grade="proxy_only")]),0)
+            if alt is not None and other["kind"]=="surface_proxy":
+                score = compare_surface(alt,m)
+                if (score["added_coverage"]>fit["added_coverage"]+.03
+                        and score["visible_coverage"]>=fit["visible_coverage"]-.02):
+                    other["retained_islands"] = True
+                    return alt,other
+    return mesh,info
 
 
 def compare_surface(mesh, m):
@@ -168,6 +269,19 @@ def compare_surface(mesh, m):
     if len(m["extra"]):
         metrics["added_coverage"] = float(np.mean(tree.query(m["extra"])[0]<=tol))
     return metrics
+
+
+def _similarity(src,dst,initial_scale):
+    """Least-squares similarity with a positive bounded scale and no reflection."""
+    a,b = src.mean(0),dst.mean(0)
+    X,Y = src-a,dst-b
+    U,s,Vt = np.linalg.svd(X.T@Y)
+    sign = np.ones(3)
+    if np.linalg.det(Vt.T@U.T)<0:
+        sign[-1] = -1
+    R = (Vt.T*sign)@U.T
+    scale = np.clip((s@sign)/max(1e-12,np.sum(X*X)),.7*initial_scale,1.45*initial_scale)
+    return R,scale,b-scale*(R@a)
 
 
 def fit_proposal(mesh, measurement):
@@ -194,6 +308,19 @@ def fit_proposal(mesh, measurement):
     # near surface along the viewing direction, not the unseen center of mass.
     tree = cKDTree(src)
     direction = m["cam"][2,:3]
+    # Penalize a generated front surface that occludes measured points.
+    px,py,pz,valid = project(dst,m["cam"],m["K"],m["mask"].shape)
+    measured = np.full(m["mask"].shape,np.inf)
+    np.minimum.at(measured,(py[valid],px[valid]),pz[valid])
+    measured = cv2.erode(measured,np.ones((3,3),np.uint8))
+    unit = max(float(m["pitch"]),.01*np.linalg.norm(np.ptp(dst,axis=0)))
+    def cost(R,s,offset):
+        x,y,z,inside = project(src@R.T*s+offset,m["cam"],m["K"],m["mask"].shape)
+        spill = np.mean(~inside | ~(m["mask"][y,x] | m["hidden"][y,x]))
+        obs = measured[y,x]
+        front = np.mean(inside & np.isfinite(obs) & (z<obs-3*unit))
+        gaps = tree.query(((dst-offset)@R)/s)[0]*s
+        return float(np.minimum(gaps/unit,8.).mean()+2*spill+3*front)
     hypotheses = []
     for perm in permutations(range(3)):
         for sign in product((-1,1),repeat=3):
@@ -207,13 +334,18 @@ def fit_proposal(mesh, measurement):
                 err,index = tree.query(((dst-offset) @ R)/scale)
                 keep = err<=np.quantile(err,.85)
                 offset = np.mean(dst[keep]-surface[index[keep]],axis=0)
-            transformed = surface+offset
-            x,y,_,inside = project(transformed,m["cam"],m["K"],m["mask"].shape)
-            spill = float(np.mean(~inside | ~(m["mask"][y,x] | m["hidden"][y,x])))
-            gaps = tree.query(((dst-offset)@R)/scale)[0]*scale
-            score = np.mean(gaps)/max(m["pitch"],.01*scale)+2*spill
-            hypotheses.append((score,R,offset))
-    _,R,offset = min(hypotheses,key=lambda h:h[0])
+            hypotheses.append((cost(R,scale,offset),R,scale,offset))
+    hypotheses.sort(key=lambda h:h[0])
+    initial = hypotheses[0][0]
+    # Refine several orientations. Keep the original pose if all updates regress.
+    for _,R,s,offset in hypotheses[:4]:
+        for step in range(12):
+            err,index = tree.query(((dst-offset)@R)/s)
+            keep = err<=np.quantile(err,.85)
+            R,s,offset = _similarity(src[index[keep]],dst[keep],scale)
+            if step%3==2:
+                hypotheses.append((cost(R,s,offset),R,s,offset))
+    best,R,scale,offset = min(hypotheses,key=lambda h:h[0])
     T = np.eye(4)
     T[:3,:3] = R*scale
     T[:3,3] = offset-T[:3,:3]@src_center
@@ -225,6 +357,7 @@ def fit_proposal(mesh, measurement):
     colors[supported] = np.vstack((m["rgb"],m["extra_rgb"]))[idx[supported]]
     mesh.visual.vertex_colors = colors
     metrics = dict(T_local_from_generated=T.tolist(),scale_m=float(scale),
+                   initial_cost=initial,refined_cost=best,
                    inferred_vertices=int((~supported).sum()),vertices=len(dist),faces=len(mesh.faces),
                    watertight=bool(mesh.is_watertight),**compare_surface(mesh,m))
     return metrics,supported

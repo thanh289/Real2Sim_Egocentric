@@ -15,7 +15,7 @@ import trimesh
 from real2sim_ego.io_schema import save_stage_npz
 from real2sim_ego.completion_worker import _generate
 from real2sim_ego.scene_geometry import reconstruct
-from real2sim_ego.shape_completion import recover, fit_proposal, observed_mesh
+from real2sim_ego.shape_completion import recover, fit_proposal, observed_mesh, compare_surface
 from real2sim_ego.stages import stage2c_clouds, stage2d_assets, stage2e_completion as stage
 from test_scene_geometry import example, Provider
 
@@ -64,6 +64,21 @@ class RecoveryTests(unittest.TestCase):
     def test_do_not_invent_under_blank_background(self):
         self.hands[:] = False
         self.assertEqual(self.recover()[1]["added_px"],0)
+
+    def test_preserve_detached_patch_without_spanning_gap(self):
+        frames,d,valid,K,masks,hands,row,idx,target = args = example()
+        data,meta = reconstruct(*args)
+        meta.update(width=row["width"])
+        obs,_,_ = recover(data,meta,0,frames,masks,hands,d)
+        y,x = np.mgrid[74:105,127:131]
+        obs["mask"][y,x] = True
+        xyz = np.stack([(x-144)*.78/250,(y-96)*.78/250,np.full(x.shape,.78)],axis=-1)
+        obs["extra"] = xyz.reshape(-1,3)-data["T_world_from_local"][0,:3,3]
+        obs["extra_rgb"] = np.zeros_like(obs["extra"],dtype=np.uint8)
+        mesh,info = observed_mesh(data,meta,0,obs)
+        self.assertEqual(info["kind"],"surface_proxy")
+        self.assertEqual(mesh.body_count,2)
+        self.assertGreater(compare_surface(mesh,obs)["added_coverage"],.95)
 
     def test_gpu_retry_and_local_export(self):
         m,_,crop = self.recover()
@@ -131,6 +146,10 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(first["reconstruction_role"],"interaction_support")
             self.assertEqual(first["selected"],"NB2d")
             self.assertEqual(first["baseline_fit"]["status"],"measured")
+            self.assertEqual(first["baseline_fit"]["source"],"zip")
+            self.assertEqual(first["protocol"],"holdout")
+            self.assertTrue(set(c["holdout_frames"]).isdisjoint(first["views"]))
+            self.assertEqual(len(first["validation_scores"]["control"]),2)
             self.assertGreater(first["baseline_fit"]["visible_coverage"],.95)
             self.assertEqual(first["models"]["triposr"]["status"],"NOT_RUN")
             self.assertEqual(second["skip"],"nonrigid_or_unknown")
@@ -138,7 +157,18 @@ class PipelineTest(unittest.TestCase):
                 self.assertIn("clip_0.jpg",z.namelist())
             with ZipFile(root/"results/proposals.zip") as z:
                 self.assertIn("clip_0/observations.npz",z.namelist())
-            self.assertEqual(stage.prepare(*args,root/"sparse"),jobs)
+                self.assertIn("clip_0/selected.ply",z.namelist())
+            (root/"expanded").mkdir()
+            with ZipFile(root/"assets/assets/clip.zip") as z:
+                for f in ("manifest.json","local_0.ply"):
+                    (root/"expanded"/f).write_bytes(z.read(f))
+            self.assertEqual(stage.prepare(*args,root/"sparse",assets_dir=root/"nothing"),jobs)
+            item = json.loads((root/"sparse/prepared.json").read_text())["clips"][0]["objects"][0]
+            self.assertEqual(item["baseline_fit"]["source"],"rebuilt")
+            self.assertEqual(item["protocol"],"diagnostic_only")
+            self.assertEqual(stage.prepare(*args,root/"loose",assets_dir=root/"expanded"),jobs)
+            item = json.loads((root/"loose/prepared.json").read_text())["clips"][0]["objects"][0]
+            self.assertEqual(item["baseline_fit"]["source"],"unpacked")
             (root/"clip.mp4").write_bytes(b"stale")
             self.assertFalse(stage.prepare(*args,root/"bad"))
             self.assertIn("SHA mismatch",(root/"bad/prepared.json").read_text())

@@ -2,11 +2,13 @@
 
 Real2Sim for egocentric RGB manipulation videos. The current workflow runs NB0 → NB0b / NB1 → NB2 → NB2b → NB2c → NB2d → NB2e (experimental). NB3–NB4 still require the legacy single-object tabletop geometry.
 
-## P6.5.1–2 · Multi-view recovery and single-GPU shape proposals
+## P6.5.2.1–3 · Multi-view recovery and held-out visual selection
 
 Run [NB2e](notebooks/nb2e_shape_completion.ipynb) with Internet on a Kaggle T4. Attach NB0 target_clips, NB2 audit, NB2b object_inventory, NB2c scene3d and NB2d asset_report.json from the same batch. Keep the optional NB2c depth_cache and NB2d assets/*.zip beside their respective reports for dense recovery and a direct mesh comparison. The [P6.5 notes](P6_5_shape_completion.md) describe input checks, limitations and the evaluation plan.
 
-NB2e uses registered rigid views to recover measured points behind occluders. TripoSR and TripoSG then use a common masked crop, each in a separate process. Set `MODELS=[]` for CPU-only recovery. `completion_diagnostics.zip` contains previews and the report. `proposals.zip` contains candidate PLYs, masks, source frame indices and fit data. The metrics use the input observations. NB2d remains authoritative for downstream work until independent validation.
+NB2e uses registered rigid views to recover measured points behind occluders. TripoSR and TripoSG use a common masked crop, each in a separate process. Set `MODELS=[]` for CPU-only recovery. The default `VALIDATE=True` needs matching depth cache files. It reserves 2–4 target frames before reconstructing a separate NB2d control and all alternatives. Selection checks silhouette and rendered depth on at least two registered test frames, then checks the transfer to the original local frame. Insufficient evidence keeps NB2d. The result changes visual geometry only.
+
+`completion_diagnostics.zip` contains previews and the report. In `proposals.zip`, use each object's `visual_file` for the selected mesh in original NB2c local metres. Keep the original NB2d output for skipped objects and for collision preflight. Unselected proposals and the control use the split reconstruction's coordinates when validation is enabled. The split tests reconstruction conditional on the existing upstream tracks. It does not independently test segmentation or reveal permanently hidden geometry.
 
 ## P6.4.4.1 · Visual quality and collision preflight
 
