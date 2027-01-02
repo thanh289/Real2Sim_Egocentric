@@ -3,56 +3,14 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
-from scipy.spatial import Delaunay, QhullError, cKDTree
+from scipy.spatial import cKDTree
 import trimesh
 
 from .utils.cloud_quality import component_labels
 from .utils.geometry3d import transform_points
+from .utils.surface_repair import boundary_edges, split_regions, surfaces, trim_pinches
 
-VERSION = "6.4.2"
-
-
-def _surface(points, colors, labels, pitch, camera, K, mask):
-    """Triangulate in the reference image. Keep depth relief and real holes."""
-    cam = transform_points(camera, points)
-    projected = cam @ K.T
-    uv = projected[:,:2]/projected[:,2:].clip(.001)
-    x,y = np.rint(uv).astype(int).T
-    h,w = mask.shape
-    ok = (cam[:,2]>.01) & (x>=0) & (y>=0) & (x<w) & (y<h)
-    ids = np.flatnonzero(ok)
-    ids = ids[mask[y[ids],x[ids]]]
-    # Use the frontmost sample per pixel, as in a depth buffer.
-    ids = ids[np.argsort(cam[ids,2])]
-    ids = ids[np.unique(y[ids]*w+x[ids], return_index=True)[1]]
-    if len(ids)<3:
-        return None
-    try:
-        faces = ids[Delaunay(uv[ids]).simplices]
-    except QhullError:
-        return None
-    # Delaunay is CCW in x-right, y-down, so reverse the front toward the camera.
-    faces = faces[:,::-1]
-    step_px = max(1., np.sqrt(mask.sum()/len(ids)))
-    step_m = max(pitch, step_px*np.median(cam[ids,2])/min(K[0,0],K[1,1]))
-    tri = uv[faces]
-    edge = tri - np.roll(tri,1,axis=1)
-    lengths = np.linalg.norm(edge,axis=2)
-    chords = np.linalg.norm(points[faces]-points[np.roll(faces,1,axis=1)],axis=2)
-    keep = ((lengths.max(1)<3.25*step_px) & (chords.max(1)<4.5*step_m)
-            & (np.ptp(labels[faces],axis=1)==0))
-    # A constrained edge must stay inside the same measured silhouette.
-    regions = cv2.connectedComponents(mask.astype(np.uint8))[1]
-    keep &= np.ptp(regions[y[faces],x[faces]],axis=1)==0
-    for samples in (tri-edge*.25, tri-edge*.5, tri-edge*.75, tri.mean(1,keepdims=True)):
-        sx,sy = np.rint(samples).astype(int).transpose(2,0,1)
-        keep &= mask[sy,sx].all(axis=1)
-    faces = faces[keep]
-    if not len(faces):
-        return None
-    ids, inverse = np.unique(faces,return_inverse=True)
-    return trimesh.Trimesh(vertices=points[ids],faces=inverse.reshape(-1,3),
-                           vertex_colors=colors[ids],process=False)
+VERSION = "6.4.3"
 
 
 def _main_patch(mesh):
@@ -70,10 +28,8 @@ def _backing(front, camera, pitch):
     The positive offset preserves an observed cavity. A cap across the rim or a
     convex hull would fill it. This estimates neither true walls nor contents.
     """
-    edges = front.edges
-    _, idx, counts = np.unique(np.sort(edges,axis=1),axis=0,return_index=True,return_counts=True)
-    boundary = edges[idx[counts==1]]
-    if not len(boundary) or counts.max()>2 or np.bincount(boundary.ravel()).max()>2:
+    boundary, multiplicity = boundary_edges(front)
+    if not len(boundary) or multiplicity>2 or np.bincount(boundary.ravel()).max()>2:
         return None, "nonmanifold_boundary"
     n = len(front.vertices)
     a,b = boundary.T
@@ -90,7 +46,34 @@ def _backing(front, camera, pitch):
     return shell, None
 
 
-def _primitives(points, colors, labels, pitch):
+def _shaft(local, pitch):
+    """A short stack of elliptical rings follows changing tool width and center."""
+    x = local[:,0]
+    lo,hi = np.percentile(x,[1,99])
+    count = int(np.clip((hi-lo)/(3*pitch),3,24))
+    bins = np.clip(((x-lo)*count/(hi-lo)).astype(int),0,count-1)
+    if np.min(np.bincount(bins,minlength=count))<2:
+        return None
+    centers, radii = [], []
+    for j in range(count):
+        a,b = np.percentile(local[bins==j,1:],[5,95],axis=0)
+        centers.append((a+b)/2)
+        radii.append(np.maximum((b-a)/2,.5*pitch))
+    angles = np.arange(12)*(2*np.pi/12)
+    unit = np.column_stack([np.cos(angles),np.sin(angles)])
+    yz = np.array(centers)[:,None]+unit*np.array(radii)[:,None]
+    vertices = np.column_stack([np.repeat(np.linspace(lo,hi,count),12),yz.reshape(-1,2)])
+    vertices = np.vstack([vertices,[lo,*centers[0]],[hi,*centers[-1]]])
+    a = np.arange((count-1)*12)
+    b = a+1-12*(a%12==11)
+    start,end = 12*count,12*count+1
+    faces = np.vstack([np.column_stack([a,b,a+12]),np.column_stack([b,b+12,a+12]),
+                       [[start,j,i] for i,j in zip(a[:12],b[:12])],
+                       [[end,i+12,j+12] for i,j in zip(a[-12:],b[-12:])]])
+    return trimesh.Trimesh(vertices=vertices,faces=faces,process=False)
+
+
+def _primitives(points, colors, labels, pitch, slender_only=False):
     """Fit each substantial component separately. Never span a hidden gap."""
     parts, kinds = [], []
     for k,count in enumerate(np.bincount(labels)):
@@ -100,9 +83,21 @@ def _primitives(points, colors, labels, pitch):
         origin = np.median(cloud,axis=0)
         axes = np.linalg.svd(cloud-origin,full_matrices=False)[2].T
         axes[:,2] = np.cross(axes[:,0],axes[:,1])
-        lo,hi = np.percentile((cloud-origin)@axes,[1,99],axis=0)
+        local = (cloud-origin)@axes
+        lo,hi = np.percentile(local,[1,99],axis=0)
         span = np.maximum(hi-lo, pitch)
-        if span[0]>=4*max(span[1:]):
+        slender = span[0]>=4*max(span[1:])
+        if slender_only and not slender:
+            return None, []
+        # A single wide gap along the axis is not evidence for a solid shaft.
+        if slender and np.diff(np.sort(local[:,0])).max()>4*pitch:
+            continue
+        part = _shaft(local,pitch) if slender and len(local)>=48 and np.ptp(local[:,1:])>pitch else None
+        center = origin+axes@((hi+lo)/2)
+        if part is not None:
+            center = origin
+            kinds.append("tapered_shaft")
+        elif slender:
             part = trimesh.creation.cylinder(radius=.5*max(span[1:]),height=span[0],sections=16)
             part.apply_transform(trimesh.transformations.rotation_matrix(np.pi/2,[0,1,0]))
             kinds.append("cylinder")
@@ -111,7 +106,7 @@ def _primitives(points, colors, labels, pitch):
             kinds.append("box")
         pose = np.eye(4)
         pose[:3,:3] = axes
-        pose[:3,3] = origin+axes@((hi+lo)/2)
+        pose[:3,3] = center
         part.apply_transform(pose)
         part.visual.vertex_colors = np.tile(np.median(colors[labels==k],axis=0).astype(np.uint8),
                                              (len(part.vertices),1))
@@ -119,7 +114,7 @@ def _primitives(points, colors, labels, pitch):
     return (trimesh.util.concatenate(parts) if parts else None), kinds
 
 
-def build_asset(data, meta, i):
+def build_asset(data, meta, i, comparison=None):
     """Return a colored local mesh and auditable routing decision for one instance."""
     obj = meta["objects"][i]
     a,b = data["offsets"][i:i+2]
@@ -142,48 +137,151 @@ def build_asset(data, meta, i):
     pitch = obj["voxel_m"]
     labels = component_labels(points,pitch)
     mask = np.unpackbits(data["ref_masks_packed"][i],count=meta["width"],axis=-1).astype(bool)
-    front = _surface(points,rgb,labels,pitch,camera,data["intrinsics_px"][t],mask)
-    rigid = obj["physical_type"]=="rigid"
-    mesh = None
-    if front is not None:
-        main, fraction = _main_patch(front)
-        # Compare back to all measured points, including any dropped components.
-        gaps = cKDTree(main.vertices).query(points)[0]
-        coverage = float(np.mean(gaps<2.5*pitch))
-        info.update(main_area_fraction=fraction,cloud_coverage=coverage,
-                    observed_faces=len(front.faces))
-        if rigid and obj["geometry_grade"]=="mesh_candidate":
-            if fraction<.95 or coverage<.92 or len(main.faces)<32:
-                info["reasons"].append("incomplete_mesh")
-            else:
-                mesh, reason = _backing(main,camera,pitch)
-                if mesh is not None:
-                    info.update(kind="rigid_shell",front_vertices=len(main.vertices),
-                                synthetic_backing_m=float(np.clip(pitch,.0005,.004)))
-                else:
-                    info["reasons"].append(reason)
-        else:
-            info["reasons"].append("limited_or_nonrigid")
-        if mesh is None:
-            # A few isolated triangles do not represent the observed surface.
-            # Test spatial support instead of vertex count, since several views
-            # may project to the same pixel.
-            support = cKDTree(front.vertices).query(points)[0]
-            info["proxy_coverage"] = float(np.mean(support<2.5*pitch))
-            if len(front.faces)>=8 and info["proxy_coverage"]>=.50:
-                mesh = front
-                info["kind"] = "surface_proxy"
-            else:
-                info["reasons"].append("sparse_triangles")
+    return _select(points, rgb, labels, pitch, camera, data["intrinsics_px"][t], mask, info, comparison)
+
+
+def _fit(mesh, points, tree, pitch, primitive=False):
+    """Two directions penalize both dropped observations and unsupported faces."""
+    if primitive:
+        # A cylinder only has vertices at its ends. Compare uniform surface
+        # samples so the result is independent of the number of rings.
+        sample, _ = trimesh.sample.sample_surface(mesh,min(16000,max(1024,4*len(points))),seed=0)
+        weights = np.ones(len(sample))
+        vertices = sample
     else:
-        info["reasons"].append("no_supported_triangles")
-    if mesh is None and rigid:
-        mesh, parts = _primitives(points,rgb,labels,pitch)
-        if mesh is not None:
-            info.update(kind="primitive_proxy",parts=parts)
-    if mesh is None:
-        info["reasons"].append("no_safe_proxy")
+        sample,weights,vertices = mesh.triangles_center,mesh.area_faces,mesh.vertices
+    gaps = cKDTree(vertices).query(points)[0]
+    dev = tree.query(sample)[0]
+    error = .5*(np.minimum(gaps,5*pitch).mean() +
+                np.average(np.minimum(dev,5*pitch),weights=weights))
+    return dict(coverage=float((gaps<2.5*pitch).mean()),
+                deviation_m=float(error),unsupported_area=float(
+                    weights[dev>3*pitch].sum()/weights.sum()))
+
+
+def _footprint(mesh, camera, K, mask):
+    # Projected Delaunay triangles have disjoint interiors even after ray
+    # smoothing and corner trimming. Sparse regions count by area, not density.
+    homogeneous = transform_points(camera,mesh.vertices) @ K.T
+    uv = homogeneous[:,:2]/homogeneous[:,2:]
+    a,b,c = uv[mesh.faces].transpose(1,0,2)
+    u,v = b-a,c-a
+    area = .5*np.abs(u[:,0]*v[:,1]-u[:,1]*v[:,0]).sum()
+    return float(min(1.,area/max(1,mask.sum())))
+
+
+def _rank(fit, fraction, pitch, boundary_ratio):
+    return float(fit["coverage"] - .18*fit["deviation_m"]/pitch -
+                 .4*fit["unsupported_area"] - .15*(1-fraction) - .1*boundary_ratio -
+                 .35*(1-fit.get("mask_coverage",1.)))
+
+
+def _topology(mesh, mask_holes):
+    # A connected orientable patch projected without folds has Euler number
+    # 1 - holes. Extruding a spurious hole creates a watertight tunnel.
+    holes = max(0,1-int(mesh.euler_number))
+    extra = max(0,holes-mask_holes)
+    adjacent = mesh.face_adjacency
+    if len(adjacent):
+        a,b = mesh.face_normals[adjacent].transpose(1,0,2)
+        roughness = float(np.mean(1-np.clip(np.sum(a*b,axis=1),-1.,1.)))
+    else:
+        roughness = 0.
+    # Bounded penalties. Preserve supported folds and openings even if the
+    # object is far from planar or has many real holes.
+    penalty = .12*extra/(extra+2.) + .08*roughness
+    return dict(holes=holes,excess_holes=extra,normal_variation=roughness,penalty=penalty)
+
+
+def _select(points, rgb, labels, pitch, camera, K, mask, info, comparison):
+    rigid = info["physical_type"]=="rigid"
+    eligible = rigid and info["geometry_grade"]=="mesh_candidate"
+    tree = cKDTree(points)
+    contours, hierarchy = cv2.findContours(mask.astype(np.uint8),cv2.RETR_CCOMP,cv2.CHAIN_APPROX_SIMPLE)
+    mask_holes = int(np.count_nonzero(hierarchy[0,:,3]>=0)) if contours else 0
+    info["mask_holes"] = mask_holes
+    attempts = info["attempts"] = []
+    shells, proxies = [], []
+    for name, raw, filled, unsafe in surfaces(points,rgb,labels,pitch,camera,K,mask,rigid):
+        if name=="baseline":
+            if comparison is not None:
+                comparison["baseline"] = raw
+            front, cuts = raw, 0
+        else:
+            front, cuts = trim_pinches(raw)
+        main, fraction = _main_patch(front)
+        fit = _fit(front,points,tree,pitch)
+        fit["mask_coverage"] = _footprint(front,camera,K,mask)
+        main_fit = _fit(main,points,tree,pitch) if len(main.faces)!=len(front.faces) else fit
+        if main_fit is not fit:
+            main_fit["mask_coverage"] = _footprint(main,camera,K,mask)
+        boundary, _ = boundary_edges(front)
+        ratio = len(boundary)/len(front.faces)
+        topology = _topology(main,mask_holes)
+        record = dict(method=name, observed_faces=len(front.faces), main_area_fraction=fraction,
+                      cloud_coverage=main_fit["coverage"],proxy_coverage=fit["coverage"],
+                      boundary_edges=len(boundary),trimmed_vertices=cuts,restored_faces=filled,
+                      unsafe_faces=unsafe, surface_fit=fit, main_fit=main_fit,topology=topology)
+        attempts.append(record)
+        if not unsafe and len(front.faces)>=8 and fit["coverage"]>=.50:
+            score = _rank(fit,fraction,pitch,ratio) - topology["penalty"]
+            record["proxy_score"] = score
+            proxies.append((score,front,record,"surface_proxy"))
+        if not eligible:
+            record["reason"] = "limited_or_nonrigid"
+        elif fraction<.95 or main_fit["coverage"]<.92 or len(main.faces)<32:
+            record["reason"] = "incomplete_mesh"
+        else:
+            shell, reason = _backing(main,camera,pitch)
+            if shell is None:
+                record["reason"] = reason
+            elif unsafe:
+                record["reason"] = "unsupported_edges"
+            elif main_fit["mask_coverage"]<.65:
+                record["reason"] = "missing_silhouette"
+            elif main_fit["unsupported_area"]>.025 or main_fit["deviation_m"]>pitch:
+                record["reason"] = "weak_depth_support"
+            else:
+                score = _rank(main_fit,fraction,pitch,ratio) - topology["penalty"]
+                record.update(shell_score=score,front_vertices=len(main.vertices))
+                shells.append((score,shell,record,"rigid_shell"))
+        if name=="baseline":
+            info["baseline_result"] = (record.get("reason") if record.get("reason") in
+                ("nonmanifold_boundary","invalid_shell","incomplete_mesh","limited_or_nonrigid")
+                else "rigid_shell")
+
+    # Test simplified geometry only where a surface is missing or unreliable.
+    # Keep the original identity and never promote a proxy to a measured shell.
+    if rigid and not shells:
+        best = max(proxies,key=lambda c:c[0]) if proxies else None
+        if best is None or best[2]["proxy_coverage"]<.92 or best[2]["main_area_fraction"]<.90:
+            segments = split_regions(points,labels,camera,K,mask)
+            visible = segments>=0
+            primitive,parts = _primitives(points[visible],rgb[visible],segments[visible],pitch,
+                                          slender_only=bool(proxies))
+            if primitive is not None:
+                fit = _fit(primitive,points,tree,pitch,primitive=True)
+                score = _rank(fit,1.,pitch,0.)
+                record = dict(method="primitives",parts=parts,surface_fit=fit,proxy_score=score)
+                attempts.append(record)
+                if primitive.is_volume and fit["coverage"]>=.50 and fit["unsupported_area"]<=.1:
+                    proxies.append((score,primitive,record,"primitive_proxy"))
+                else:
+                    record["reason"] = "weak_primitive_support"
+    if not shells and not proxies:
+        info["reasons"] += ["sparse_triangles" if attempts else "no_supported_triangles","no_safe_proxy"]
         return None,info
-    info.update(vertices=len(mesh.vertices),faces=len(mesh.faces),
-                watertight=bool(mesh.is_watertight),extent_m=mesh.extents.tolist())
+    _,mesh,chosen,kind = max(shells or proxies,key=lambda c:c[0])
+    info.update(kind=kind,selected=chosen["method"],vertices=len(mesh.vertices),
+                faces=len(mesh.faces),watertight=bool(mesh.is_watertight),extent_m=mesh.extents.tolist())
+    for key in ("main_area_fraction","cloud_coverage","observed_faces","front_vertices","parts"):
+        if key in chosen:
+            info[key] = chosen[key]
+    if kind=="rigid_shell":
+        info["synthetic_backing_m"] = float(np.clip(pitch,.0005,.004))
+        if chosen["topology"]["excess_holes"]:
+            info["reasons"].append("check_extra_openings")
+    else:
+        info["proxy_coverage"] = chosen["surface_fit"]["coverage"]
+        info["reasons"].append(chosen.get("reason","approximate_geometry"))
     return mesh,info

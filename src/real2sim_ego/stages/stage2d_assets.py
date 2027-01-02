@@ -37,21 +37,31 @@ def _render(mesh, angle, bounds, width=344, height=212):
     return panel
 
 
-def _row(i, points, rgb, mesh, info):
-    row = np.full((305,1080,3),BG,np.uint8)
+def _row(i, points, rgb, mesh, info, comparison=None):
+    row = np.full((342,1440,3),BG,np.uint8)
     title = f"{info['id']}   {info['name'][:32]}    /    {info['kind']}"
     _label(row,title,(18,24),PALETTE[i%len(PALETTE)],.57)
     notes = info["quality_flags"]+info["reasons"]
-    _label(row,", ".join(notes)[:108],(18,48),size=.46)
+    _label(row,", ".join(notes)[:105],(18,48),size=.46)
+    _label(row,"Before  /  "+info.get("baseline_result","no surface"),(725,25),size=.51)
+    _label(row,"Selected  /  "+info.get("selected","none"),(1080,25),size=.51)
     if len(points):
         row[59:271,12:356] = _panel(points,rgb,344,212,50)
+    if comparison and "baseline" in comparison:
+        row[59:271,368:712] = _render(comparison["baseline"],50,points)
+        _label(row,"Before  /  50 deg",(374,292))
     if mesh is not None:
-        row[59:271,368:712] = _render(mesh,50,points)
-        row[59:271,724:1068] = _render(mesh,0,points)
-        _label(row, f"{info['faces']} faces    closed {info['watertight']}",(728,24))
+        row[59:271,724:1068] = _render(mesh,50,points)
+        row[59:271,1080:1424] = _render(mesh,0,points)
+        _label(row, f"{info['faces']} faces    closed {info['watertight']}",(1080,48),size=.47)
         _label(row, f"frame {info['ref_frame']}    {len(points)} pts",(18,292))
-        _label(row,"RGB mesh  /  50 deg",(374,292))
-        _label(row,"RGB mesh  /  front",(730,292))
+        _label(row,"Selected  /  50 deg",(730,292))
+        _label(row,"Selected  /  front",(1086,292))
+    for j,att in enumerate(info.get("attempts",[])):
+        fit = att.get("main_fit",att["surface_fit"])
+        label = f"{att['method']} {fit['coverage']:.1%} / {1000*fit['deviation_m']:.2f} mm"
+        color = PALETTE[i%len(PALETTE)] if att["method"]==info.get("selected") else (182,194,208)
+        _label(row,label,(18+282*j,324),color,.45)
     return row
 
 
@@ -71,9 +81,9 @@ def _export(source, out, row):
                   scene_status=row["status"],support_only=meta["support_only"],world=meta["world"],
                   instance_ids=meta["instance_ids"],objects=items,units="m",
                   coordinates="local per object at ref_frame", missing_boxes=meta["missing_boxes"])
-    header = np.full((55,1080,3),BG,np.uint8)
+    header = np.full((55,1440,3),BG,np.uint8)
     _label(header,video,(18,33),size=.6)
-    _label(header,"Local cloud  /  selected geometry  /  front",(560,33))
+    _label(header,"Local cloud    /    before and after repair    /    main coverage and deviation",(560,33))
     panels = [header]
     bundle = out/"assets"/(stem+".zip")
     tmp = bundle.with_suffix(".partial")
@@ -81,8 +91,9 @@ def _export(source, out, row):
         for i,obj in enumerate(meta["objects"]):
             a,b = data["offsets"][i:i+2]
             try:
-                mesh, info = build_asset(data,meta,i)
-                panel = _row(i,data["xyz_local"][a:b],data["rgb"][a:b],mesh,info)
+                comparison = {}
+                mesh, info = build_asset(data,meta,i,comparison)
+                panel = _row(i,data["xyz_local"][a:b],data["rgb"][a:b],mesh,info,comparison)
                 if mesh is not None:
                     info["file"] = f"local_{i}.ply"
                     archive.writestr(info["file"],mesh.export(file_type="ply"))
@@ -134,7 +145,13 @@ def run(source, out, limit=None):
             results.append(result)
             print(row["video"],result["status"],result["seconds"],result.get("error",""),flush=True)
         objects = [obj for r in results for obj in r.get("objects",[])]
+        candidates = [o for o in objects if o.get("geometry_grade")=="mesh_candidate"]
         summary = dict(version=VERSION,scene_version=SCENE_VERSION,clips=results,
+                       mesh_candidates=len(candidates),
+                       baseline_shells=sum(o.get("baseline_result")=="rigid_shell" for o in candidates),
+                       selected_methods=dict(Counter(o["selected"] for o in objects if "selected" in o)),
+                       recovered_shells=sum(o["kind"]=="rigid_shell" and
+                                            o.get("baseline_result")!="rigid_shell" for o in candidates),
                        counts=dict(Counter(r["status"] for r in results)),
                        kinds=dict(Counter(o["kind"] for o in objects)))
         save(out/"asset_report.json",summary)
